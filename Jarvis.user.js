@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.353
+// @version      2000.354
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.353
+/*  Jarvis Bot 2000.354
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -240,7 +240,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.353';
+  const APP_VERSION = '2000.354';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -1440,15 +1440,7 @@ try { (function () {
     uiSize:       GM_getValue('cbUiSize', 'n'),
     timerDispSec: GM_getValue('cbTimerDispSec', 5),    // panel refresh
     bgPollSec:    GM_getValue('cbBgPollSec', 300),     // OC/DTM/travel background fetches (±20% → 4–6 min)
-    /* Tablet mode (2000.309): one front-panel switch that bundles this whole
-     * performance section with the costly optional toggles (hover, SG lists,
-     * props, silent audio, worker ticker) into their lowest-resource setting,
-     * for an old/low-RAM device (e.g. a tablet in Firefox that runs out of
-     * memory). The panel handler snapshots whatever was actually running
-     * BEFORE applying the preset, so switching it back off restores your real
-     * setup rather than a guess — same reasoning as the ALL switch's
-     * snapshot/restore (2000.256). */
-    tabletMode:   GM_getValue('cbTabletMode', false),
+    // (Tablet mode, 2000.309, was removed in 2000.354 — see buildUI.)
     // Anti-bot / soft-ban message detection — pauses everything and alerts.
     antiBotOn:    GM_getValue('cbAntiBotOn', true),
     // Scrap → FMJ conversion at store.aspx?p=s (5 scrap = 1000 FMJ).
@@ -1875,7 +1867,7 @@ try { (function () {
    * this is a genuine retry, not an interrupted send. */
   function _deferTgQ(id, at) { const q = _loadTgQ(); const it = q.find(i => i.id === id); if (it) { it.nextAt = at; it.sentAt = 0; _saveTgQ(q); } }
   function _backoffOrDropTgQ(id, attempts, label) {
-    if (attempts >= 8) { _removeTgQ(id); console.error(APP_TAG, label || 'TG', 'give up after', attempts, 'tries'); return; }
+    if (attempts >= 8) { _removeTgQ(id); console.error(APP_TAG, label || 'TG', 'give up after', attempts, 'tries'); if (label === 'Discord') dcLog('GAVE UP', { attempts }); return; }
     _deferTgQ(id, Date.now() + Math.min(60000, 2000 * attempts));
   }
 
@@ -1922,8 +1914,24 @@ try { (function () {
    * Discord, while the Test button — pressed with Settings open, so no
    * navigation — always worked. Event posts are already deduped BEFORE the queue
    * (dcSendOnce), so the cost is a rare duplicate; only the test passes false. */
+  /* DISCORD DELIVERY LOG (2000.354). Rank-ups kept going missing with nothing
+   * to show where. Every step a Discord item takes — queued, sent, refused,
+   * retried, dropped — is kept here (last 20, localStorage) and shown in Copy
+   * diagnostics as `discordLog`, so the next miss names its own step. */
+  function dcLog(ev, item, extra) {
+    try {
+      const p = item && item.payload, e = p && p.embeds && p.embeds[0];
+      const arr = JSON.parse(localStorage.getItem('cbDcLog') || '[]');
+      const a = Array.isArray(arr) ? arr : [];
+      a.push({ t: Date.now(), ev, title: e ? String(e.title || '').slice(0, 60) : '', n: item ? item.attempts || 0 : 0,
+               x: extra != null ? String(extra).slice(0, 120) : '' });
+      while (a.length > 20) a.shift();
+      localStorage.setItem('cbDcLog', JSON.stringify(a));
+    } catch(_){}
+  }
+
   function sendDiscord(embed, content, critical = true) {
-    if (!dcConfigured()) return;
+    if (!dcConfigured()) { dcLog('not queued: Discord off / bad URL', { payload: { embeds: [embed] } }); return; }
     const q = _loadTgQ();
     /* `content` is the plain line above the embed, used only to carry a mention.
      * allowed_mentions is stated explicitly rather than relying on the webhook
@@ -1933,9 +1941,12 @@ try { (function () {
       payload.content = String(content).slice(0, 300);
       payload.allowed_mentions = { parse: ['users', 'roles', 'everyone'] };
     }
-    q.push({ id: Date.now() + '_' + Math.random().toString(36).slice(2, 7),
-             dest: 'dc', payload, attempts: 0, nextAt: 0, crit: !!critical, sentAt: 0 });
+    const dItem = { id: Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+             dest: 'dc', payload, attempts: 0, nextAt: 0, crit: !!critical, sentAt: 0 };
+    q.push(dItem);
+    dcLog('queued', dItem, location.pathname);
     _capTgQ(q, 50);
+    if (!q.includes(dItem)) dcLog('EVICTED from a full queue', dItem);
     _saveTgQ(q);
     pumpTgQueue();
   }
@@ -2015,7 +2026,7 @@ try { (function () {
       const it = q[i];
       if (!it.sentAt || _tgInFlight[it.id]) continue;
       if (it.crit) { it.sentAt = 0; continue; }     // never assume for these
-      if (it.dest === 'dc') sweptDc++;
+      if (it.dest === 'dc') { sweptDc++; dcLog('dropped: mid-send on page change (assumed delivered)', it); }
       q.splice(i, 1); swept++;
     }
     if (swept) {
@@ -2041,6 +2052,7 @@ try { (function () {
       _tgInFlight[item.id] = true;
       item.attempts = (item.attempts || 0) + 1;
       item.sentAt = Date.now();     // survives the page; see the sweep above
+      if (dest === 'dc') dcLog('sending', item);
       _saveTgQ(q);
       GM_xmlhttpRequest({
         method:'POST',
@@ -2054,6 +2066,7 @@ try { (function () {
           if (r.status === 200 || r.status === 204) {
             _removeTgQ(item.id);
             console.log(APP_TAG, label, 'sent');
+            if (dest === 'dc') dcLog('SENT ' + r.status, item);
           } else if (r.status === 429) {
             /* Two different shapes: Telegram nests it under `parameters`, Discord
              * puts `retry_after` at the top level and in SECONDS as a float. */
@@ -2066,6 +2079,7 @@ try { (function () {
             // ntfy.sh rate-limits (and briefly bans) after repeated failures — back right off.
             if (dest === 'nt') wait = Math.max(wait, 60000);
             console.error(APP_TAG, label, '429 — retry in', wait, 'ms');
+            if (dest === 'dc') dcLog('429 rate-limited, retry', item, wait + 'ms');
             _deferTgQ(item.id, Date.now() + wait);
           } else if (dest === 'nt' && (r.status === 401 || r.status === 403) && ntTok) {
             /* The server refused the token. Remember it (by hash) and re-send
@@ -2082,11 +2096,12 @@ try { (function () {
             _removeTgQ(item.id);
           } else {
             console.error(APP_TAG, label, 'fail', r.status, isDc ? (r.responseText||'').slice(0,120) : '');
+            if (dest === 'dc') dcLog('FAILED ' + r.status, item, (r.responseText || '').slice(0, 120));
             _backoffOrDropTgQ(item.id, item.attempts, label);
           }
         },
-        onerror: () => { delete _tgInFlight[item.id]; console.error(APP_TAG, label, 'err'); _backoffOrDropTgQ(item.id, item.attempts, label); },
-        ontimeout: () => { delete _tgInFlight[item.id]; console.error(APP_TAG, label, 'timeout'); _backoffOrDropTgQ(item.id, item.attempts, label); }
+        onerror: () => { delete _tgInFlight[item.id]; console.error(APP_TAG, label, 'err'); if (dest === 'dc') dcLog('network error', item); _backoffOrDropTgQ(item.id, item.attempts, label); },
+        ontimeout: () => { delete _tgInFlight[item.id]; console.error(APP_TAG, label, 'timeout'); if (dest === 'dc') dcLog('timeout', item); _backoffOrDropTgQ(item.id, item.attempts, label); }
       });
     }
   }
@@ -2226,14 +2241,19 @@ try { (function () {
   let _dcRefusal = '';
   function dcSendOnce(bucket, key, embed, content) {
     _dcRefusal = '';
-    if (!dcConfigured()) { _dcRefusal = 'Discord off or webhook URL invalid'; return false; }
+    const _r = (why) => { _dcRefusal = why; dcLog('not queued: ' + why, { payload: { embeds: [embed] } }, bucket + ':' + key); return false; };
+    if (!dcConfigured()) return _r('Discord off or webhook URL invalid');
     /* These two were dlog() — invisible unless verbose debug was on. A Discord
      * post silently not happening is exactly the case you need to SEE, so they
      * are plain logs now. */
-    if (!dc.thisDevice) { _dcRefusal = '"Post from this device" is off'; console.warn(APP_TAG, `[DC] NOT POSTING ${bucket}: this device is set not to post. Each device is a different player — this should normally be ON.`); return false; }
-    if (!tabs.isMaster)  { _dcRefusal = 'not the master tab'; console.warn(APP_TAG, `[DC] NOT POSTING ${bucket}: this tab is not the master tab.`); return false; }
-    if (!seenOnce(bucket, key, 60)) { _dcRefusal = 'already posted this event'; console.log(APP_TAG, `[DC] Already posted ${bucket}:${key} — not posting again`); return false; }
-    if (dcRecentlySent(embed)) { _dcRefusal = 'identical post sent in the last minute'; return false; }
+    if (!dc.thisDevice) { dcLog('not queued: "Post from this device" is off', { payload: { embeds: [embed] } }); _dcRefusal = '"Post from this device" is off'; console.warn(APP_TAG, `[DC] NOT POSTING ${bucket}: this device is set not to post. Each device is a different player — this should normally be ON.`); return false; }
+    /* No master-tab gate since 2000.354: seenOnce below is shared by every tab
+     * (localStorage) and keyed by the EVENT, so it already stops two tabs
+     * posting the same thing — and the gate silently dropped any event first
+     * seen in a tab that was not master at that instant (e.g. a script check
+     * answered in a second tab). */
+    if (!seenOnce(bucket, key, 60)) { dcLog('not queued: already posted this event', { payload: { embeds: [embed] } }, bucket + ':' + key); _dcRefusal = 'already posted this event'; console.log(APP_TAG, `[DC] Already posted ${bucket}:${key} — not posting again`); return false; }
+    if (dcRecentlySent(embed)) return _r('identical post sent in the last minute');
     sendDiscord(embed, content);
     return true;
   }
@@ -3361,6 +3381,7 @@ try { (function () {
       pendingCriticalAlerts: J('cbCritAlerts', []).map(c => `${c.key}  (${String(c.msg || '').replace(/<[^>]+>/g, '').slice(0, 120)})`),
       // 2000.351: which rank Jarvis last saw, and every rank-up it detected + what Discord did.
       rankLastSeen: (() => { try { return rankState.lastName || '(none)'; } catch (_) { return '?'; } })(),
+      discordLog: J('cbDcLog', []).slice().reverse().map(r => `${tm(r.t)}  ${r.ev}${r.title ? '  "' + r.title + '"' : ''}${r.n ? '  try ' + r.n : ''}${r.x ? '  · ' + r.x : ''}`),
       rankUps: J('cbRankUpLog', []).slice().reverse().map(r => `${tm(r.t)}  ${r.from} → ${r.to}  · Discord: ${r.dc}  [${r.page || ''}]`),
       alertChannels: `Telegram ${tg.enabled ? 'on' : 'off'} · Discord ${dcConfigured() ? 'on' : 'off'} · NTFY ${ntfyConfigured() ? 'on' : 'off'}`
     };
@@ -4977,6 +4998,7 @@ try { (function () {
 
   function updateTimers() {
     if (!_shadow) return;
+    readOcDtmLivePage();   // free, once per page load, only on the plain OC / DTM page (2000.354)
     if (!_timerEls.dtm) {
       _timerEls.dtm = _shadow.querySelector('#jb-dtm');
       _timerEls.oc = _shadow.querySelector('#jb-oc');
@@ -5018,13 +5040,30 @@ try { (function () {
            * was swallowed and nothing posted anywhere.
            *
            * Only the tab allowed to ANNOUNCE the change may record it. */
-          if (tabs.isMaster) {
-            if (rankState.lastName && bar.rank !== rankState.lastName) {
-              onRankUp(rankState.lastName, bar.rank);
+          /* ANY TAB MAY ANNOUNCE (2000.354). The master-only rule above left a
+           * gap: a rank-up seen by a tab that was not master at that moment
+           * (a second tab, or the brief election after a page load) was not
+           * recorded or announced there. seenOnce in dcSendOnce is
+           * localStorage-backed and keyed by the transition, so two tabs
+           * cannot post it twice — the master gate bought nothing.
+           *
+           * Read fresh from GM storage, never the copy taken at page load, and
+           * only ever announce a move UP the RANKS ladder: a tab sitting on an
+           * old page shows the OLD rank, and must not post "Boss → Hitman" or
+           * drag the stored name backwards. Only the master tab may record a
+           * lower rank (death / new account), and that is never announced. */
+          const lastNm = String(GM_getValue('cbRankLastName', '') || '');
+          if (bar.rank !== lastNm) {
+            const ri = n => RANKS.findIndex(r => r[0].toLowerCase() === String(n || '').trim().toLowerCase());
+            const iNew = ri(bar.rank), iOld = ri(lastNm);
+            const up = !lastNm ? false : (iNew >= 0 && iOld >= 0) ? iNew > iOld : true;
+            const down = !!lastNm && iNew >= 0 && iOld >= 0 && iNew < iOld;
+            if (up) onRankUp(lastNm, bar.rank);
+            if (!down || tabs.isMaster) {
+              rankState.lastName = bar.rank;
+              GM_setValue('cbRankLastName', rankState.lastName);
             }
-            rankState.lastName = bar.rank;
-            GM_setValue('cbRankLastName', rankState.lastName);
-          }
+          } else rankState.lastName = lastNm;
         }
         if (typeof bar.rankPct === 'number') {
           rankState.pct = bar.rankPct;
@@ -5059,13 +5098,57 @@ try { (function () {
    * schedule fetches OC and DTM separately: one sitting on a 2h cooldown no
    * longer gets re-fetched every time the other one is due — the reference drops
    * DTM from its refresh the same way when it is far off. */
+  /* Returns true when every page asked for was read and stored (2000.354), so
+   * maybeBgFetch only books the long gap after a fetch that actually landed. */
   async function collectTimers(which) {
-    if (isHalted()) return;
-    if (st.inJail || paused) return;
+    if (isHalted()) return false;
+    if (st.inJail || paused) return false;
+    let ok = true;
     try {
-      if (which !== 'oc')  { const d = await fetchDtmTimer(); if (d) storeDtm(d); }
-      if (which !== 'dtm') { const o = await fetchOcTimer();  if (o) storeOc(o); }
+      if (which !== 'oc')  { const d = await fetchDtmTimer(); if (d) storeDtm(d); else ok = false; }
+      if (which !== 'dtm') { const o = await fetchOcTimer();  if (o) storeOc(o); else ok = false; }
       updateTimers();
+    } catch(_){ ok = false; }
+    return ok;
+  }
+
+  /* === OC/DTM TIMERS PICKED UP SOONER (2000.354) ===
+   * Reported: the OC and DTM timers were slow to change. Four causes:
+   *  1. The long gap (4–6 min) was booked BEFORE the fetch. Jarvis changes page
+   *     every few seconds, so a fetch cut off mid-flight cost a whole cycle.
+   *     Now a short retry is booked first and the long gap only on success.
+   *  2. The gap was worked out from the OLD stored timer, before the fetch had
+   *     said anything. It is now worked out from the fresh one.
+   *  3. A RUNNING OC/DTM was re-read only every 4–6 min, so the cooldown that
+   *     starts when it finishes appeared late. Running → every 2–3 min.
+   *  4. The OC/DTM page itself, whenever Jarvis or you are on it, was never
+   *     read for free; and the game's "Organized Crime / DTM notification" mail
+   *     never prompted a re-read. Both do now. */
+  const BG_RETRY_MS = 60 * 1000;
+  const BG_RUNNING_MS = 150 * 1000;
+  function bgFetchOcDtm(kind, pollMs) {
+    bgSetDue(kind, bgJit(BG_RETRY_MS));
+    collectTimers(kind).then(ok => { if (ok) bgSetDue(kind, bgGapFor(kind, pollMs)); }).catch(() => {});
+  }
+  function ocDtmBumpNow(kind) { try { GM_setValue(BG_DUE[kind], 0); } catch(_){} }
+  let _ocDtmLiveRead = '';
+  function readOcDtmLivePage() {
+    try {
+      if (location.pathname.toLowerCase() !== '/authenticated/organizedcrime.aspx') return;
+      const q = location.search.charAt(0) === '?' ? location.search.slice(1) : location.search;
+      // Only the plain OC page and the plain DTM page — an accept link or any
+      // other view (?ocid=…&pos=…) shows a different layout.
+      const kind = q === '' ? 'oc' : /^p=dtm$/i.test(q) ? 'dtm' : null;
+      if (!kind || _ocDtmLiveRead === location.href) return;
+      if (!document.querySelector('#ctl00_userInfo_lblrank, .NewGridTitle')) return;   // not rendered yet
+      _ocDtmLiveRead = location.href;
+      const d = kind === 'oc' ? parseOcDtmDoc(document, 'OC', 'Start an Organized Crime')
+                              : parseOcDtmDoc(document, 'DTM', 'Start a Drugs Transportation Mission');
+      if (!d) return;
+      if (kind === 'oc') storeOc(d); else storeDtm(d);
+      const pollMs = Math.max(30, Math.min(900, Number(cfg.bgPollSec) || 300)) * 1000;
+      bgSetDue(kind, bgGapFor(kind, pollMs));
+      dlog(APP_TAG, `[TIMER] ${kind.toUpperCase()} read from the page in front of us`);
     } catch(_){}
   }
 
@@ -5178,7 +5261,12 @@ try { (function () {
         remMs = (t && !t.ready) ? (t.remaining || 0) * 1000 : 0;
       }
     } catch(_) {}
-    if (remMs <= 0) return bgJit(pollMs);         // ready / running / nothing stored yet
+    if (remMs <= 0) {
+      // Running: the cooldown starts the moment it finishes — look more often.
+      let running = false;
+      try { const x = kind === 'oc' ? getOc() : kind === 'dtm' ? getDtm() : null; running = !!(x && x.inProgress); } catch(_){}
+      return running ? bgJit(Math.min(pollMs, BG_RUNNING_MS)) : bgJit(pollMs);   // ready / nothing stored yet
+    }
     // Land just after it comes ready. Jittered, so it isn't a predictable beat.
     return Math.min(bgJit(BG_QUIET_CAP), Math.max(bgJit(pollMs), remMs + 5000 + Math.floor(Math.random() * 10000)));
   }
@@ -5188,8 +5276,8 @@ try { (function () {
     if (isHalted() || st.inJail || paused || st.acting) return false;
     const pollMs = Math.max(30, Math.min(900, Number(cfg.bgPollSec) || 300)) * 1000;
     const now = Date.now();
-    if (now >= bgDueAt('oc'))     { bgSetDue('oc',     bgGapFor('oc', pollMs));     collectTimers('oc');  return true; }
-    if (now >= bgDueAt('dtm'))    { bgSetDue('dtm',    bgGapFor('dtm', pollMs));    collectTimers('dtm'); return true; }
+    if (now >= bgDueAt('oc'))     { bgFetchOcDtm('oc', pollMs);  return true; }
+    if (now >= bgDueAt('dtm'))    { bgFetchOcDtm('dtm', pollMs); return true; }
     if (now >= bgDueAt('travel')) { bgSetDue('travel', bgGapFor('travel', pollMs)); fetchTravel();   return true; }
     /* The hot city. Re-read on a schedule rather than once a day, because a
      * stale one sends you flying to the wrong city — and until 2000.261 nothing
@@ -5677,6 +5765,7 @@ try { (function () {
           } else if (nId > Number(seen || 0)) {
             GM_setValue('cbLastPayoutMailId', nId);
             console.log(`${APP_TAG}[XP] ${doneKind.toUpperCase()} completion notification (mail ${mailId})`);
+            ocDtmBumpNow(doneKind);   // it has finished — its cooldown is on the page now (2000.354)
             try { notePayout(doneKind); } catch(e) { console.warn(APP_TAG, '[XP] payout note failed', e); }
           }
         }
@@ -5886,6 +5975,7 @@ try { (function () {
           const ok = inviteKind === 'dtm'
             ? await handleDtmInvite(mailId, href)
             : await handleOcInvite(mailId, href);
+          if (ok) ocDtmBumpNow(inviteKind);   // joined one — re-read that timer now (2000.354)
           if (ok || tries >= INVITE_MAX_TRIES) {
             markHandledInvite(inviteKind, mailId);
             if (!ok) console.warn(`${APP_TAG}[INVITE] ${K} ${mailId} failed ${tries}× — giving up on it`);
@@ -10484,8 +10574,7 @@ try { (function () {
             tog('jb-hover-on','🔍 Hover', { title: 'Player hover tooltip (switching off needs a reload)' }) +
             tog('jb-sg-on',   '🎨 SG lists', { title: 'Colour player links from your Starvinggeeks lists — watched (orange), safe (green), allied (blue). Read-only: three GETs, nothing is ever sent.',
                                               extra: ' <span id="jb-sg-status" style="font-size:9px;letter-spacing:0.02em;flex:0 0 auto">—</span>' }) +
-            tog('jb-sgpush-on',  '📤 SG Push', { on: sgPush.on, title: 'Send the fields ticked in Settings → System → Starvinggeeks Data Push (all off by default) to starvinggeeks.net every few minutes. This switch alone sends nothing without at least one field ticked there.' }) +
-            tog('jb-tablet-mode','📱 Tablet',  { on: cfg.tabletMode, title: 'Ultra-low-resource preset for an old/low-RAM device. Pushes panel refresh, background polls and the XP backstop to their slowest settings, and switches off Hover, SG lists, Props, Silent audio and the Worker ticker. Switching this back off restores exactly what you had before.' })
+            tog('jb-sgpush-on',  '📤 SG Push', { on: sgPush.on, title: 'Send the fields ticked in Settings → System → Starvinggeeks Data Push (all off by default) to starvinggeeks.net every few minutes. This switch alone sends nothing without at least one field ticked there.' })
           )}
         </div>
       </div>
@@ -10928,7 +11017,7 @@ try { (function () {
             <label class="jb-switch jb-mb" title="Verbose console logging for diagnostics. Off keeps the console quiet (real events still log)."><input type="checkbox" id="jb-debug" ${_debug?'checked':''}> 🐛 Verbose debug logging</label>
             <hr class="jb-sep">
             <div class="jb-sect-title">Performance (low-RAM devices)</div>
-            <div class="jb-sub jb-mb" style="line-height:1.5">For an old tablet: raise these to cut memory and CPU. Everything else costly — Hover, SG lists, Props, Silent audio, Worker ticker — already has its own switch on the panel or above. The front-panel <b>📱 Tablet</b> switch applies all of this at once, and restores exactly what you had when switched back off.</div>
+            <div class="jb-sub jb-mb" style="line-height:1.5">For an old tablet: raise these to cut memory and CPU. Everything else costly — Hover, SG lists, Props, Silent audio, Worker ticker — already has its own switch on the panel or above.</div>
             <div class="jb-row">
               <label class="jb-label" style="white-space:nowrap">Panel refresh (s):</label>
               <input class="jb-input jb-input-sm" type="number" id="jb-perf-disp" value="${cfg.timerDispSec}" min="2" max="60">
@@ -11762,64 +11851,39 @@ try { (function () {
     { const k = _shadow.querySelector('#jb-ka-worker');
       if (k) k.addEventListener('change', e => { ka.worker = e.target.checked; saveKa(); if (ka.worker) startKaWorker(); else stopKaWorker(); }); }
 
-    /* Tablet mode (2000.309) — bundles the performance knobs and the costly
-     * optional toggles into one switch for an old/low-RAM device. Mirrors the
-     * ALL switch's snapshot/restore (2000.256): the ON direction snapshots
-     * whatever was actually running BEFORE the preset, so switching it back
-     * OFF restores your real setup rather than defaulting to something. */
-    const TABLET_SNAP_KEY = 'cbTabletPreMode';
-    { const tcb = _shadow.querySelector('#jb-tablet-mode');
-      if (tcb) tcb.addEventListener('change', e => {
-        const on = e.target.checked;
-        cfg.tabletMode = on; GM_setValue('cbTabletMode', on);
-        let snap = null;
-        if (on) {
-          GM_setValue(TABLET_SNAP_KEY, {
-            timerDispSec: cfg.timerDispSec, bgPollSec: cfg.bgPollSec, xpPollSec: cfg.xpPollSec,
-            hoverOn: hoverCfg.on, sgOn: sgCfg.on, propOn: propWatch.on,
-            kaAudio: ka.audio, kaWorker: ka.worker, kaWake: ka.wakeLock
-          });
-          cfg.timerDispSec = 60; GM_setValue('cbTimerDispSec', 60);
-          cfg.bgPollSec = 900; GM_setValue('cbBgPollSec', 900); try { resetBgDue(); } catch(_){}
-          cfg.xpPollSec = 1800; GM_setValue('cbXpPollSec', 1800); GM_setValue('cbLastStatRefresh', 0);
-          hoverCfg.on = false; saveHoverCfg();
-          sgCfg.on = false; saveSgCfg(); try { renderSgStatusUI(); } catch(_){}
-          propWatch.on = false; savePropWatch(); try { propWatchStart(); } catch(_){}
-          ka.audio = false; ka.worker = false; ka.wakeLock = false; saveKa();
-          try { stopKaAudio(); } catch(_){}
-          try { stopKaWorker(); } catch(_){}
-          try { releaseWakeLock(); } catch(_){}
-          setStatus('📱 Tablet mode on — ultra-low resource preset applied');
-        } else {
-          snap = GM_getValue(TABLET_SNAP_KEY, null);
-          if (snap) {
-            cfg.timerDispSec = snap.timerDispSec; GM_setValue('cbTimerDispSec', cfg.timerDispSec);
-            cfg.bgPollSec = snap.bgPollSec; GM_setValue('cbBgPollSec', cfg.bgPollSec); try { resetBgDue(); } catch(_){}
-            cfg.xpPollSec = snap.xpPollSec; GM_setValue('cbXpPollSec', cfg.xpPollSec);
-            hoverCfg.on = !!snap.hoverOn; saveHoverCfg();
-            sgCfg.on = !!snap.sgOn; saveSgCfg();
-            if (sgCfg.on) { try { initSgLists(); fetchSgLists(true); } catch(_){} }
-            try { renderSgStatusUI(); } catch(_){}
-            propWatch.on = !!snap.propOn; savePropWatch(); try { propWatchStart(); } catch(_){}
-            ka.audio = !!snap.kaAudio; ka.worker = !!snap.kaWorker; ka.wakeLock = !!snap.kaWake; saveKa();
-            if (ka.audio) { try { startKaAudio(); } catch(_){} }
-            if (ka.worker) { try { startKaWorker(); } catch(_){} }
-            if (ka.wakeLock) { try { requestWakeLock(); } catch(_){} }
-          }
-          setStatus('📱 Tablet mode off' + (snap ? ' — previous settings restored' : ''));
-        }
-        try { restartTimerIntervals(); } catch(_){}
-        // Reflect the programmatic changes in every other switch/field on the panel.
-        const perfDisp = _shadow.querySelector('#jb-perf-disp'); if (perfDisp) perfDisp.value = cfg.timerDispSec;
-        const perfPoll = _shadow.querySelector('#jb-perf-poll'); if (perfPoll) perfPoll.value = cfg.bgPollSec;
-        const xpPollEl = _shadow.querySelector('#jb-xp-poll'); if (xpPollEl) xpPollEl.value = cfg.xpPollSec;
-        const hoverEl = _shadow.querySelector('#jb-hover-on'); if (hoverEl) hoverEl.checked = hoverCfg.on;
-        const sgEl = _shadow.querySelector('#jb-sg-on'); if (sgEl) sgEl.checked = sgCfg.on;
-        const propEl = _shadow.querySelector('#jb-prop-on'); if (propEl) propEl.checked = propWatch.on;
-        const kaAudioEl = _shadow.querySelector('#jb-ka-audio'); if (kaAudioEl) kaAudioEl.checked = ka.audio;
-        const kaWorkerEl = _shadow.querySelector('#jb-ka-worker'); if (kaWorkerEl) kaWorkerEl.checked = ka.worker;
-        const kaWakeEl = _shadow.querySelector('#jb-ka-wake'); if (kaWakeEl) kaWakeEl.checked = ka.wakeLock;
-      }); }
+    /* TABLET MODE REMOVED (2000.354), by request. It pushed the background
+     * polls to 900s — OC/DTM timers re-read only every 12–18 minutes — along with
+     * the panel refresh and the XP backstop. A device that still had it ON is put
+     * back ONCE to what it had before (the snapshot taken when it was switched
+     * on), or to the normal defaults if there is no snapshot. Hover, SG lists,
+     * Props and the keep-alive extras are restored from the snapshot too; with
+     * none they are left as they are (each has its own switch). */
+    if (GM_getValue('cbTabletMode', false)) {
+      GM_setValue('cbTabletMode', false);
+      const snap = GM_getValue('cbTabletPreMode', null) || {};
+      const num = (v, d) => (Number(v) > 0 ? Number(v) : d);
+      cfg.timerDispSec = num(snap.timerDispSec, 5);    GM_setValue('cbTimerDispSec', cfg.timerDispSec);
+      cfg.bgPollSec    = num(snap.bgPollSec, 300);     GM_setValue('cbBgPollSec', cfg.bgPollSec);
+      cfg.xpPollSec    = num(snap.xpPollSec, 300);     GM_setValue('cbXpPollSec', cfg.xpPollSec);
+      try { resetBgDue(); } catch(_){}
+      if (snap.timerDispSec != null) {
+        hoverCfg.on = !!snap.hoverOn; saveHoverCfg();
+        sgCfg.on = !!snap.sgOn; saveSgCfg();
+        if (sgCfg.on) { try { initSgLists(); fetchSgLists(true); } catch(_){} }
+        propWatch.on = !!snap.propOn; savePropWatch(); try { propWatchStart(); } catch(_){}
+        ka.audio = !!snap.kaAudio; ka.worker = !!snap.kaWorker; ka.wakeLock = !!snap.kaWake; saveKa();
+        if (ka.audio) { try { startKaAudio(); } catch(_){} }
+        if (ka.worker) { try { startKaWorker(); } catch(_){} }
+        if (ka.wakeLock) { try { requestWakeLock(); } catch(_){} }
+      }
+      try { restartTimerIntervals(); } catch(_){}
+      try { renderSgStatusUI(); } catch(_){}
+      const setV = (id, v) => { const el = _shadow.querySelector(id); if (el) { if (el.type === 'checkbox') el.checked = !!v; else el.value = v; } };
+      setV('#jb-perf-disp', cfg.timerDispSec); setV('#jb-perf-poll', cfg.bgPollSec); setV('#jb-xp-poll', cfg.xpPollSec);
+      setV('#jb-hover-on', hoverCfg.on); setV('#jb-sg-on', sgCfg.on); setV('#jb-prop-on', propWatch.on);
+      setV('#jb-ka-audio', ka.audio); setV('#jb-ka-worker', ka.worker); setV('#jb-ka-wake', ka.wakeLock);
+      console.warn(APP_TAG, `[PERF] Tablet mode has been removed — restored background polls ${cfg.bgPollSec}s, panel refresh ${cfg.timerDispSec}s, XP backstop ${cfg.xpPollSec}s${snap.timerDispSec != null ? ' and the switches it had turned off' : ' (defaults — no earlier settings were saved)'}.`);
+    }
 
     { const d = _shadow.querySelector('#jb-debug');
       if (d) d.addEventListener('change', e => { _debug = e.target.checked; GM_setValue('cbDebug', _debug); }); }
@@ -16470,6 +16534,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
      * timers current — the intervals in restartTimerIntervals are only a
      * backstop, because a page rarely lives long enough for one to fire. See
      * maybeBgFetch. Fire-and-forget: it must never delay an action. */
+    try { readOcDtmLivePage(); } catch(_){}
     try { maybeBgFetch(); } catch(_){}
     try { missionTick(); } catch(_){}      // missions: read ~every 15 min, auto-start if switched on
     try { maybeWatchScan(); } catch(_){}   // online / mod / property — see maybeWatchScan
