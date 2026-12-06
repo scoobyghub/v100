@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.354
+// @version      2000.355
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.354
+/*  Jarvis Bot 2000.355
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -240,7 +240,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.354';
+  const APP_VERSION = '2000.355';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -2217,6 +2217,10 @@ try { (function () {
    * message: a rank-up is keyed from→to, a witness by its mail id.
    */
   const DC_DUP_WINDOW_MS = 60000;
+  /* How long an event key blocks a repeat post (2000.355). Long enough to cover
+   * re-detection across reloads and tabs; short enough that a new round's
+   * rank-ups, or a later check with the same wording, post again. */
+  const DC_EVENT_TTL_MS = 12 * 60 * 60 * 1000;
 
   function dcRecentlySent(embed) {
     const h = contentHash(JSON.stringify(embed));
@@ -2252,7 +2256,7 @@ try { (function () {
      * posting the same thing — and the gate silently dropped any event first
      * seen in a tab that was not master at that instant (e.g. a script check
      * answered in a second tab). */
-    if (!seenOnce(bucket, key, 60)) { dcLog('not queued: already posted this event', { payload: { embeds: [embed] } }, bucket + ':' + key); _dcRefusal = 'already posted this event'; console.log(APP_TAG, `[DC] Already posted ${bucket}:${key} — not posting again`); return false; }
+    if (!seenWithin(bucket, key, DC_EVENT_TTL_MS, 60)) { dcLog('not queued: already posted this event', { payload: { embeds: [embed] } }, bucket + ':' + key); _dcRefusal = 'already posted this event'; console.log(APP_TAG, `[DC] Already posted ${bucket}:${key} — not posting again`); return false; }
     if (dcRecentlySent(embed)) return _r('identical post sent in the last minute');
     sendDiscord(embed, content);
     return true;
@@ -2275,7 +2279,7 @@ try { (function () {
     if (fields.length) e.fields = fields;
     // Keyed by the transition, so the same rank-up can never post twice however
     // many times it is re-detected.
-    return dcSendOnce('dcrank', `${fromName}>${toName}`, e) ? 'queued for Discord' : `not sent: ${_dcRefusal || 'unknown'}`;
+    return dcSendOnce('dcrank', `${st.player || '?'}|${fromName}>${toName}`, e) ? 'queued for Discord' : `not sent: ${_dcRefusal || 'unknown'}`;
   }
 
   function discordWitness(mailId, killer, victim) {
@@ -2491,6 +2495,28 @@ try { (function () {
     if (arr.length > cap) arr.splice(0, arr.length - cap); // keep newest `cap`
     try { localStorage.setItem(lsk, JSON.stringify(arr)); } catch (e) {}
     return true; // first sighting — caller may alert
+  }
+
+  /* seenOnce, but entries EXPIRE after ttlMs (2000.355). seenOnce remembers a key
+   * for ever, which is wrong for any key that can legitimately come round again:
+   * a new round re-climbs Scum→Wannabe→… and every one of those rank-ups had been
+   * "already posted" in an earlier round — that is why rank-ups never reached
+   * Discord ("not sent: already posted this event", Sylvester 2026-12-06). Same for
+   * an on-page staff check with no readable question, whose key is the fixed text
+   * "Check the page": the first one alerted, every later one was silent. A fresh
+   * bucket name (cbSeenT_) so the old for-ever entries cannot block anything. */
+  function seenWithin(bucket, id, ttlMs, cap = 60) {
+    if (id == null) return true;
+    const lsk = 'cbSeenT_' + bucket;
+    let arr;
+    try { arr = JSON.parse(localStorage.getItem(lsk) || '[]'); } catch (e) { arr = []; }
+    if (!Array.isArray(arr)) arr = [];
+    const now = Date.now(), key = String(id);
+    arr = arr.filter(e => e && typeof e.k === 'string' && now - (Number(e.t) || 0) < ttlMs);
+    const seen = arr.some(e => e.k === key);
+    if (!seen) { arr.push({ k: key, t: now }); if (arr.length > cap) arr.splice(0, arr.length - cap); }
+    try { localStorage.setItem(lsk, JSON.stringify(arr)); } catch (e) {}
+    return !seen;
   }
 
   // Cheap stable hash for content-derived dedup ids (FNV-1a, hex string).
@@ -3378,6 +3404,11 @@ try { (function () {
       })),
       lastStop: (() => { try { const h = GM_getValue('cbHaltInfo', null); return h ? `${tm(h.at)}  ${h.reason}  on ${h.page || '?'}` : 'never recorded'; } catch (_) { return '?'; } })(),
       sessionFalseAlarms: J('cbSessionFalseAlarms', []).map(f => `${tm(f.at)}  ${f.src}`),
+      // 2000.355: when the inbox was last actually read, and the staff watermark.
+      mail: (() => { try {
+        const ic = mailIconState();
+        return `last inbox read ${tm(localStorage.getItem('cbLastMailFetch'))} · icon ${ic.known ? (ic.has ? 'UNREAD ' + ic.ct : 'none') : 'not found'} · staff watermark ${Math.max(Number(GM_getValue('cbLastScriptTestId', 0)) || 0, Number(GM_getValue('cbLastStaffMailId', 0)) || 0)}`;
+      } catch (_) { return '?'; } })(),
       pendingCriticalAlerts: J('cbCritAlerts', []).map(c => `${c.key}  (${String(c.msg || '').replace(/<[^>]+>/g, '').slice(0, 120)})`),
       // 2000.351: which rank Jarvis last saw, and every rank-up it detected + what Discord did.
       rankLastSeen: (() => { try { return rankState.lastName || '(none)'; } catch (_) { return '?'; } })(),
@@ -3566,7 +3597,7 @@ try { (function () {
     // One critical alert per distinct message. Reload-proof like the staff check,
     // because this is the one you most need to actually see.
     const sig = body.replace(/\s+/g, ' ').trim().substring(0, 160);
-    if (seenOnce('antibot', contentHash(sig), 20)) {
+    if (seenWithin('antibot', contentHash(sig), 12 * 3600000, 20)) {   // expires: see seenWithin (2000.355)
       const untilLine = rem > 0
         ? `\n⏰ Until ${new Date(until).toLocaleString('en-GB', { timeZone:'Europe/Amsterdam' })} (Amsterdam) — ${mins}m`
         : '';
@@ -3606,7 +3637,7 @@ try { (function () {
       // between two questions (A→B→A) won't re-alert on A's reappearance — each
       // distinct question alerts exactly once. Borrowed from the moderator script.
       const sig = q.substring(0,120);
-      if (seenOnce('sqlcheck', contentHash(sig), 30)) {
+      if (seenWithin('sqlcheck', contentHash(sig), 6 * 3600000, 30)) {   // expires: see seenWithin (2000.355)
         localStorage.setItem('cbSqlCheckFp', sig); // keep for the clear-on-gone logic below
         queueCriticalAlert('sqlcheck:' + contentHash(sig),
           `❗ <b>STAFF CHECK</b>\n${st.player||'?'} | ${fmtDate()}\n${esc(sig)}\n⚠️ Answer in-game to avoid a soft ban`,
@@ -3680,9 +3711,21 @@ try { (function () {
     );
   }
 
+  /* Staff disguise the words: Stipe's of 2026-12-06 was "Sscr1pt t3st" — a 3 for
+   * the e and a doubled S, which the old /scr[i1]pt\s*(test|check)/ never matched
+   * (2000.355). So digits/symbols are read back as letters and doubled letters
+   * collapsed before matching: "Sscr1pt t3st", "SCR!PT-TE5T", "scr1pt ch3ck" all
+   * read as "script test/check". Loose on purpose — a false match costs one
+   * alert, a missed one a soft ban. */
+  function leetNorm(s) {
+    return String(s || '').toLowerCase()
+      .replace(/[1!|]/g, 'i').replace(/3/g, 'e').replace(/0/g, 'o')
+      .replace(/[4@]/g, 'a').replace(/[5$]/g, 's').replace(/7/g, 't')
+      .replace(/([a-z])\1+/g, '$1');
+  }
   function isScriptTestSubject(subject, row) {
-    // "check" as well as "test", and a 1 for the i — the owner's pattern (2000.347).
-    return /^scr[i1]pt\s*(test|check)$/i.test(String(subject||'').trim()) || /\bscr[i1]pt\s*(test|check)\b/i.test(String(row||''));
+    const re = /scr[il]pt[\s\W_]*(test|check)/;
+    return re.test(leetNorm(subject)) || re.test(leetNorm(row));
   }
 
   /* === ONLINE WATCH FUNCTIONS === */
@@ -5400,6 +5443,72 @@ try { (function () {
   // While sitting on the mailbox page itself, re-read at most this often (it
   // used to re-fetch on every ~2.5s loop tick).
   const MAIL_ON_PAGE_MS = 30000;
+  /* While the header icon shows UNREAD mail, poll every 90–150s instead of 4–7
+   * min (2000.355). A script test gives ten minutes to reply; Stipe's of
+   * 2026-12-06 sat unseen for the whole of a 4–7 min gap while Jarvis ran. The
+   * "count went up" trigger in checkNewMsgs cannot be relied on when mail was
+   * already unread (the icon may only say "some"). Costs requests only while
+   * something is actually unread — Jarvis reading a body clears it. */
+  const MAIL_UNREAD_MIN_MS = 90 * 1000, MAIL_UNREAD_SPAN_MS = 60 * 1000;
+
+  /* ONE decision for "fetch the inbox now?", used by the normal loop and by the
+   * staff-mail check that runs while the loop is held. Stamps the clocks when it
+   * says yes or when it skips on the icon. `held` = paused / Settings open /
+   * break / sleep: the page is not reloading, so the header icon is frozen at
+   * whatever it showed on load and cannot be trusted — fetch on the gap alone. */
+  function mailPollDecide(held) {
+    const now = Date.now();
+    const lastMail = parseInt(localStorage.getItem('cbLastMailTs') || '0', 10);
+    const lastReal = parseInt(localStorage.getItem('cbLastMailFetch') || '0', 10);
+    const onMail = curPage() === 'mailbox';
+    const icon = mailIconState();
+    const unreadGap = parseInt(localStorage.getItem('cbMailUnreadGap') || '0', 10) || MAIL_UNREAD_MIN_MS;
+    const gap = onMail ? MAIL_ON_PAGE_MS : (icon.has && !held) ? Math.min(mailGapMs(), unreadGap) : mailGapMs();
+    if (!(now - lastMail > gap)) return false;
+    localStorage.setItem('cbLastMailTs', String(now));
+    rollMailGap();
+    localStorage.setItem('cbMailUnreadGap', String(MAIL_UNREAD_MIN_MS + Math.floor(Math.random() * MAIL_UNREAD_SPAN_MS)));
+    const backstop = parseInt(localStorage.getItem('cbMailBackstop') || '0', 10) || MAIL_BACKSTOP_MIN_MS;
+    const forced = lastMail === 0 || onMail || held || (now - lastReal > backstop);
+    if (forced || !icon.known || icon.has) {
+      localStorage.setItem('cbLastMailFetch', String(now));
+      localStorage.setItem('cbMailBackstop', String(MAIL_BACKSTOP_MIN_MS + Math.floor(Math.random() * MAIL_BACKSTOP_SPAN_MS)));
+      return true;
+    }
+    dlog(APP_TAG, '[MAIL] Icon reads no mail — poll skipped');
+    return false;
+  }
+
+  /* STAFF MAIL WHILE HELD (2000.355). The inbox poll lives deep in mainLoop,
+   * below the `paused` / Settings-open return and every break and sleep return —
+   * so while any of those held the loop, a script test was not looked for at all
+   * (Sylvester had Settings open for 12 minutes straight after Stipe's). This
+   * runs ABOVE those returns and reads the inbox for STAFF / SCRIPT-TEST mail
+   * only: no invites accepted, no payout / witness / shot handling, no plain
+   * New Mail — those wait for the loop, exactly as before.
+   *   · Never while HALTED (gmGet refuses anyway) — off means off (§4).
+   *   · Only on an /authenticated/ page, i.e. while signed in; a sleep logout is
+   *     on the login page and is left alone.
+   *   · A fetch that lands on the login page does NOT trigger the session check
+   *     (quiet), so it can never reload us into a re-login during sleep. */
+  function loopHeldReason() {
+    if (_uiPaused) return 'Settings open';
+    if (paused) return 'paused';
+    if (breaks.isSleeping || (breaks.sleepOn && isSleepWindow())) return 'sleep';
+    if (modBreakActive()) return 'mod break';
+    const now = Date.now();
+    if (breaks.lunchEndAt > 0 && now < breaks.lunchEndAt) return 'lunch';
+    if (breaks.coffeeEndAt > 0 && now < breaks.coffeeEndAt) return 'coffee';
+    return '';
+  }
+  async function staffMailWhileHeld() {
+    if (isHalted() || !tabs.isMaster || !critAlertsOn()) return;
+    if (!/^\/authenticated\//i.test(location.pathname)) return;
+    const why = loopHeldReason();
+    if (!why || !mailPollDecide(true)) return;
+    dlog(APP_TAG, `[MAIL] staff-mail check while held (${why})`);
+    await checkMail({ staffOnly: true });
+  }
   const GM_TIMEOUT       = 20000;
   const INVITE_STALE     = 15*60*1000;
   const SCRIPT_TEST_STALE= 5*60*1000;   // no longer gates script-test alerts (2000.347) — see checkMail
@@ -5502,7 +5611,9 @@ try { (function () {
   }
 
   // Chokepoint for every mail read — inbox poll, bodies, accept links.
-  function gmGet(url) {
+  // `quiet` (2000.355): a login-page answer does not start the session check —
+  // used by the held-loop staff-mail check, which may run during sleep.
+  function gmGet(url, quiet) {
     if (isHalted()) return Promise.reject(new Error('halted'));
     return new Promise((res, rej) => {
       GM_xmlhttpRequest({
@@ -5510,7 +5621,7 @@ try { (function () {
         headers:{'Cache-Control':'no-cache,no-store','Pragma':'no-cache'},
         onload: r => {
           const fin = r.finalUrl||url;
-          if (respIsLogin(fin)) noteSessionLost('mail check');
+          if (respIsLogin(fin) && !quiet) noteSessionLost('mail check');
           if (r.status >= 200 && r.status < 300) res({html:r.responseText, finalUrl:fin, status:r.status});
           else rej(new Error(`HTTP ${r.status} for ${fin}`));
         },
@@ -5644,16 +5755,19 @@ try { (function () {
 
   let _mailBusy = false;
 
-  async function checkMail() {
+  // opts.staffOnly (2000.355): staff / script-test mail ONLY — see staffMailWhileHeld.
+  async function checkMail(opts = {}) {
+    const staffOnly = !!(opts && opts.staffOnly);
     if (isHalted()) return;
     if (_mailBusy) return;
     _mailBusy = true;
     try {
       if (!tabs.isMaster) return;
-      if (!st.autoOC && !st.autoDTM && !(tg.enabled && (tg.messages || tg.scriptTest || tg.staffMail)) && !ntfyConfigured()) return;
+      if (staffOnly ? !critAlertsOn()
+                    : (!st.autoOC && !st.autoDTM && !(tg.enabled && (tg.messages || tg.scriptTest || tg.staffMail)) && !ntfyConfigured())) return;
 
       const inboxUrl = `${location.origin}/authenticated/mailbox.aspx?p=m`;
-      const res = await gmGet(inboxUrl);
+      const res = await gmGet(inboxUrl, staffOnly);
       if (!/\/authenticated\/mailbox\.aspx/i.test(res.finalUrl)) {
         console.warn(`${APP_TAG}[MAIL] inbox fetch did not land on the mailbox (${String(res.finalUrl||'').replace(/^https?:\/\/[^/]+/,'')}) — mail NOT checked`);
         return;
@@ -5749,7 +5863,7 @@ try { (function () {
          * parseTmnDate reads the game's Amsterdam clock as UTC and is an hour or
          * two out. On the first ever poll it just records the watermark, so a
          * mailbox full of old notifications can't retro-label today's history. */
-        const doneKind = OC_DONE_RE.test(rowTxt) ? 'oc'
+        const doneKind = staffOnly ? null : OC_DONE_RE.test(rowTxt) ? 'oc'
                        : DTM_DONE_RE.test(rowTxt) ? 'dtm' : null;
         if (doneKind) {
           const seen = GM_getValue('cbLastPayoutMailId', null);
@@ -5778,7 +5892,7 @@ try { (function () {
          * The full subject is logged on every match because WITNESS_RE was written
          * without a confirmed example — read a real one off the console and tighten
          * the pattern from that. */
-        if (WITNESS_RE.test(rowTxt)) {
+        if (!staffOnly && WITNESS_RE.test(rowTxt)) {
           const seenW = GM_getValue('cbLastWitnessMailId', null);
           const nId = parseInt(mailId, 10) || 0;
           if (seenW === null) {
@@ -5817,7 +5931,7 @@ try { (function () {
          * burst of stale alerts - and here it would be worse than noise, because
          * it would retreat to the HQ and spend credits over a shot from last week.
          * Falls through, so the mail still reaches the normal new-mail alert. */
-        if (cfg.shotAlertOn && SHOT_RE.test(rowTxt)) {
+        if (!staffOnly && cfg.shotAlertOn && SHOT_RE.test(rowTxt)) {
           const seenS = GM_getValue('cbLastShotMailId', null);
           const nId = parseInt(mailId, 10) || 0;
           if (seenS === null) {
@@ -5922,6 +6036,9 @@ try { (function () {
             }
           }
         }
+
+        // Held-loop check: staff mail was all it came for (2000.355).
+        if (staffOnly) continue;
 
         /* Invite handling. Both kinds run the identical gate sequence, so it lives
          * in one place — the OC and DTM versions had drifted apart, which is how
@@ -16278,6 +16395,10 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
      * simply being open. */
     try { checkLowHp(); } catch(e) { console.warn(APP_TAG, '[HEAL] low-hp alert', e); }
 
+    // Staff / script-test mail is still looked for while the loop is held by a
+    // pause, Settings, a break or sleep — everything below may return (2000.355).
+    try { await staffMailWhileHeld(); } catch(e) { console.warn(APP_TAG, '[MAIL] held check', e); }
+
     if (paused || _uiPaused) {
       // Name the reason every tick — the panel used to just sit there.
       setStatus('⏸ Paused — ' + (paused ? (_pauseWhy || 'waiting for you') : 'Settings is open'));
@@ -16506,25 +16627,10 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
        * by checkNewMsgs when the count rises, or by Settings) forces a real fetch.
        * A real fetch also happens at least every 25–35 min regardless of the icon,
        * as a backstop for staff mail. */
-      const now = Date.now();
-      const lastMail = parseInt(localStorage.getItem('cbLastMailTs')||'0',10);
-      const lastReal = parseInt(localStorage.getItem('cbLastMailFetch')||'0',10);
-      const onMail = curPage() === 'mailbox';
-      const due = onMail ? (now - lastMail > MAIL_ON_PAGE_MS) : (now - lastMail > mailGapMs());
-      if (due) {
-        localStorage.setItem('cbLastMailTs', String(now));
-        rollMailGap();
-        const icon = mailIconState();
-        const backstop = parseInt(localStorage.getItem('cbMailBackstop')||'0',10) || MAIL_BACKSTOP_MIN_MS;
-        const forced = lastMail === 0 || onMail || (now - lastReal > backstop);
-        if (forced || !icon.known || icon.has) {
-          localStorage.setItem('cbLastMailFetch', String(now));
-          localStorage.setItem('cbMailBackstop', String(MAIL_BACKSTOP_MIN_MS + Math.floor(Math.random() * MAIL_BACKSTOP_SPAN_MS)));
-          try { await checkMail(); } catch(_){}
-          if (localStorage.getItem(LS_PEND_DTM) || localStorage.getItem(LS_PEND_OC)) { schedLoop(500); return; }
-        } else {
-          dlog(APP_TAG, '[MAIL] Icon reads no mail — poll skipped');
-        }
+      // The decision (gap, icon gate, unread fast-poll, backstop) is mailPollDecide (2000.355).
+      if (mailPollDecide(false)) {
+        try { await checkMail(); } catch(e) { console.warn(APP_TAG, '[MAIL] check threw', e); }
+        if (localStorage.getItem(LS_PEND_DTM) || localStorage.getItem(LS_PEND_OC)) { schedLoop(500); return; }
       }
     }
 
