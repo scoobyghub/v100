@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.355
+// @version      2000.356
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.355
+/*  Jarvis Bot 2000.356
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -240,7 +240,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.355';
+  const APP_VERSION = '2000.356';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -1404,7 +1404,7 @@ try { (function () {
     crimeInt:    GM_getValue('cbCrimeInt', 125),
     gtaInt:      GM_getValue('cbGtaInt', 245),
     jailInt:     GM_getValue('cbJailInt', 3),
-    jailDailyLimit: GM_getValue('cbJailDailyLimit', 2000),
+    jailDailyLimit: GM_getValue('cbJailDailyLimit', 2400),   // the game's XP cap per the owner's 4.20.302 (2000.356)
     /* FALLBACK ONLY since 2000.289 — normally we wait out the sentence the page
      * states. This is the gap used near release, or if it did not parse. */
     jailCheckInt:GM_getValue('cbJailCheckInt', 15),
@@ -1459,7 +1459,7 @@ try { (function () {
     dtmKickGraceSec:GM_getValue('cbDtmKickGraceSec', 180), // seated-but-offline grace
     // Per-action daily attempt limits (0 = unlimited). Jail keeps its own.
     dailyLimitOn:  GM_getValue('cbDailyLimitOn', false),
-    dailyLimitCrime: GM_getValue('cbDailyLimitCrime', 0),
+    dailyLimitCrime: GM_getValue('cbDailyLimitCrime', 160),  // XP cap per the owner (2000.356); only bites with the switch on
     dailyLimitGta:   GM_getValue('cbDailyLimitGta', 0),
     dailyLimitBooze: GM_getValue('cbDailyLimitBooze', 0),
     // No-XP limiter extra trigger: also cap an action if it has gained no XP for
@@ -1756,6 +1756,15 @@ try { (function () {
   if (!GM_getValue('cbMsgCheckInt120', false)) {
     GM_setValue('cbMsgCheckInt120', true);
     if (Number(tg.msgCheckInt) === 30) { tg.msgCheckInt = 120; GM_setValue('cbMsgCheckInt', 120); }
+  }
+  /* One-time (2000.356): the owner's 4.20.302 gives the game's daily XP caps as
+   * crime 160, jail 2,400, GTA and booze none. Settings writes these values, so a
+   * new default alone would not reach an existing install: lift only the OLD
+   * defaults (jail 2000, crime 0 = none). A value someone chose is left alone. */
+  if (!GM_getValue('cbCaps355', false)) {
+    GM_setValue('cbCaps355', true);
+    if (Number(cfg.jailDailyLimit) === 2000) { cfg.jailDailyLimit = 2400; GM_setValue('cbJailDailyLimit', 2400); }
+    if (!Number(cfg.dailyLimitCrime)) { cfg.dailyLimitCrime = 160; GM_setValue('cbDailyLimitCrime', 160); }
   }
 
   /* 120s -> 240s base, randomised to 4–7 minutes (2000.344).
@@ -3105,6 +3114,7 @@ try { (function () {
     st.halted = false;
     GM_setValue('cbHalted', false);
     saveSt();
+    try { sgUnblock(); } catch(_){}   // a Starvinggeeks 403 pause ends at Stop → Start, as in the owner's (2000.356)
     startAllServices();
     console.log(`${APP_TAG}[HALT] Resumed.${reason ? ' (' + reason + ')' : ''}`);
     setStatus('▶️ Resumed');
@@ -3508,6 +3518,8 @@ try { (function () {
     }
     if (!has) { const m = document.title.match(/(\d+)\s+new\s+mails?/i); if (m) { known = true; has = true; ct = parseInt(m[1], 10) || 1; } }
     if (!has) { if (document.querySelector('img[src*="new_message_1.gif"]')) { known = true; has = true; ct = 1; } }
+    // The game's status refresh is fresher than a server-rendered icon (2000.356).
+    try { const p = pstMailState(); if (p) { known = true; if (p.has) { has = true; ct = Math.max(ct, p.ct || 1); } } } catch(_){}
     return { known, has, ct };
   }
 
@@ -4858,6 +4870,39 @@ try { (function () {
 
   const LS_PROT_END = 'cbProtEnd', LS_PROT_ST = 'cbProtStatus';
 
+  /* OC / DTM COMPLETED TODAY (2000.356, the owner's 4.20.302 tmnCountOCDTMDone).
+   * statistics.aspx?p=p shows lifetime "Number of Organized Crimes" / "Number of
+   * Drugs Transportation Missions". Those only go up, so any rise since the last
+   * read is a finished OC/DTM — commander or participant alike. Read for free
+   * from the protection fetch (same page) and when you open that page. Counted
+   * per game-day and shown in the panel's daily strip. A first read only sets
+   * the baseline; a jump of more than 5 (e.g. after a long gap) is capped. */
+  function noteOcDtmStats(html) {
+    const s = String(html || '');
+    const om = s.match(/Number of Organized Crimes<\/td>\s*<td[^>]*>\s*(\d+)/i);
+    const dm = s.match(/Number of Drugs Transportation Missions<\/td>\s*<td[^>]*>\s*(\d+)/i);
+    if (!om && !dm) return;
+    const now = { oc: om ? parseInt(om[1], 10) : null, dtm: dm ? parseInt(dm[1], 10) : null };
+    let old = null; try { old = JSON.parse(localStorage.getItem('cbOcDtmStats') || 'null'); } catch(_) {}
+    try { localStorage.setItem('cbOcDtmStats', JSON.stringify({ oc: now.oc != null ? now.oc : old && old.oc, dtm: now.dtm != null ? now.dtm : old && old.dtm })); } catch(_){}
+    if (!old) return;
+    const day = gameDayStr();
+    let d = null; try { d = JSON.parse(localStorage.getItem('cbOcDtmDay') || 'null'); } catch(_) {}
+    if (!d || d.day !== day) d = { day, oc: 0, dtm: 0 };
+    let changed = false;
+    for (const k of ['oc', 'dtm']) {
+      if (now[k] == null || old[k] == null) continue;
+      const delta = now[k] - old[k];
+      if (delta > 0) { d[k] += Math.min(delta, 5); changed = true; console.log(`${APP_TAG}[STATS] ${k.toUpperCase()} completed ×${delta} (stats page ${old[k]} → ${now[k]})`); }
+    }
+    try { localStorage.setItem('cbOcDtmDay', JSON.stringify(d)); } catch(_){}
+    if (changed) { try { updateDailyCountUI(); } catch(_){} }
+  }
+  function ocDtmDoneToday() {
+    try { const d = JSON.parse(localStorage.getItem('cbOcDtmDay') || 'null'); return d && d.day === gameDayStr() ? d : { oc: 0, dtm: 0 }; }
+    catch(_) { return { oc: 0, dtm: 0 }; }
+  }
+
   async function fetchProt() {
     if (isHalted()) return;
     try {
@@ -4865,7 +4910,9 @@ try { (function () {
       const r = await fetch(url, { method:'GET', headers:{'Cache-Control':'no-cache'}, credentials:'same-origin' });
       if (!r.ok) return;
       if (respIsLogin(r.url)) { noteSessionLost('protection check'); return; }
-      const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+      const html = await r.text();
+      try { noteOcDtmStats(html); } catch(_){}   // same page — OC/DTM completed counts (2000.356)
+      const doc = new DOMParser().parseFromString(html, 'text/html');
       const el = doc.getElementById('ctl00_main_lblNewPlayerProtectionEndDate');
       if (el) {
         const txt = el.textContent.trim();
@@ -5501,6 +5548,36 @@ try { (function () {
     if (breaks.coffeeEndAt > 0 && now < breaks.coffeeEndAt) return 'coffee';
     return '';
   }
+  /* THE GAME'S OWN NEW-MAIL COUNTER (2000.356, from the owner's 4.20.302
+   * tmnPausedModMailWatch). The status refresh (hndlr.ashx?m=pst) that the XP
+   * interceptor already reads carries `newMailCount` / `newMails`. The game's
+   * page fires it every 15s while it sits still — which is exactly when the
+   * loop is held (break, pause, Settings open) and the header icon is frozen.
+   * So: when that counter CHANGES to "new mail", read the inbox on the next tick
+   * (cbLastMailTs = 0 forces both the normal poll and the held staff check).
+   * Passive — no extra request to learn it. Keyed on the counter's value, so a
+   * counter that stays put does not re-trigger every 15s. Nothing is fetched
+   * while halted; the inbox is then read straight after resuming. */
+  const LS_PST_MAIL = 'cbPstMail';
+  function onPstMail(d) {
+    if (!d || (d.newMailCount === undefined && d.newMails === undefined)) return;
+    const ct = Number(d.newMailCount) || 0;
+    const nm = d.newMails == null ? '' : String(d.newMails);
+    const has = ct > 0 || (nm !== '' && nm !== '0');
+    const sig = ct + '|' + nm;
+    const prev = localStorage.getItem('cbPstMailSig');
+    try { localStorage.setItem(LS_PST_MAIL, JSON.stringify({ has, ct, t: Date.now() })); } catch(_){}
+    if (sig === prev) return;
+    try { localStorage.setItem('cbPstMailSig', sig); } catch(_){}
+    if (!has) return;
+    try { localStorage.setItem('cbLastMailTs', '0'); } catch(_){}
+    console.log(`${APP_TAG}[MAIL] The game reports new mail (${sig}) — reading the inbox on the next tick`);
+  }
+  function pstMailState() {
+    try { const p = JSON.parse(localStorage.getItem(LS_PST_MAIL) || 'null'); return p && Date.now() - (p.t || 0) < 60000 ? p : null; }
+    catch(_) { return null; }
+  }
+
   async function staffMailWhileHeld() {
     if (isHalted() || !tabs.isMaster || !critAlertsOn()) return;
     if (!/^\/authenticated\//i.test(location.pathname)) return;
@@ -6537,6 +6614,36 @@ try { (function () {
     return true;
   }
 
+  /* ACCEPTED WHILE JAILED (2000.356, from the owner's 4.20.302
+   * tmnOCAcceptJailUndo). The accept link was followed but the game answered
+   * "You are in jail!" — the accept never registered. The invite had already
+   * been marked handled when it was queued, so it used to be lost: the handler
+   * sat on the jail message until its 2-minute window ran out. Now the accept
+   * URL is put back in the pending slot (which mainLoop only follows when NOT in
+   * jail), so it is re-tried once the sentence is over. At most 3 times per
+   * invite, so a link that keeps landing in jail cannot loop for ever. */
+  function inviteJailRequeue(kind) {
+    if (!/organizedcrime\.aspx/i.test(location.pathname) || !/accept/i.test(location.search)) return false;
+    const msg = (document.getElementById('ctl00_lblMsg') || {}).textContent || '';
+    if (!/you are in jail/i.test(msg) && !/you are in jail/i.test((document.body && document.body.textContent) || '')) return false;
+    const K = kind.toUpperCase();
+    const url = location.origin + location.pathname + location.search;
+    const tk = 'cbInvJailRetry_' + kind;
+    let rec = {}; try { rec = JSON.parse(localStorage.getItem(tk) || '{}') || {}; } catch(_) {}
+    const n = rec.url === url ? (rec.n || 0) + 1 : 1;
+    try { localStorage.setItem(tk, JSON.stringify({ url, n })); } catch(_){}
+    if (kind === 'dtm') { clearDtmHandle(); } else { localStorage.removeItem('cbPendOcHandle'); localStorage.removeItem('cbPendOcHandleTs'); }
+    st.acting = false; st.action = ''; GM_setValue('cbActStart', 0);
+    if (n > 3) {
+      console.warn(`${APP_TAG}[INVITE] ${K} accept landed in jail ${n - 1}× — giving up on it`);
+      return true;
+    }
+    localStorage.setItem(kind === 'dtm' ? LS_PEND_DTM : LS_PEND_OC, url);
+    console.warn(`${APP_TAG}[INVITE] ${K} accept answered "you are in jail" — kept the invite, re-trying after the sentence (${n}/3)`);
+    setStatus(`⛓️ ${K} invite kept — accepting after jail`);
+    return true;
+  }
+
   function handleOcPage() {
     if (localStorage.getItem('cbPendOcHandle') !== 'true') return false;
     const pts = parseInt(localStorage.getItem('cbPendOcHandleTs')||'0',10);
@@ -6550,9 +6657,10 @@ try { (function () {
       if (retry) { localStorage.removeItem(LS_PEND_OC); try { const u = new URL(retry); window.location.href = u.pathname+u.search; } catch(_) { window.location.href = retry.replace(/^https?:\/\/[^/]+/,''); } return true; }
       return false;
     }
+    if (inviteJailRequeue('oc')) return false;   // let the jail flow run; retried after the sentence
     st.acting = true; st.action = 'oc'; GM_setValue('cbActStart', Date.now());
 
-    const acceptLink = [...document.querySelectorAll('a')].find(a => (a.textContent||'').trim().toLowerCase() === 'accept' && (a.getAttribute('href')||'').toLowerCase().includes('organizedcrime.aspx'));
+    const acceptLink =[...document.querySelectorAll('a')].find(a => (a.textContent||'').trim().toLowerCase() === 'accept' && (a.getAttribute('href')||'').toLowerCase().includes('organizedcrime.aspx'));
     if (acceptLink) { setTimeout(() => acceptLink.click(), rndDelay(DLY.quick)); return true; }
 
     // TRANSPORTER WITH AN EMPTY CAR LIST — see the block comment above.
@@ -6632,6 +6740,7 @@ try { (function () {
       return false;
     }
 
+    if (inviteJailRequeue('dtm')) return false;  // let the jail flow run; retried after the sentence
     // Block other actions while on the DTM page
     st.acting = true; st.action = 'dtm'; GM_setValue('cbActStart', Date.now());
 
@@ -6918,12 +7027,13 @@ try { (function () {
   }
 
   function sgPushPost(body) {
+    if (sgBlocked(SG_PUSH_URL)) return Promise.reject(new Error('paused after a 403'));
     return new Promise((res, rej) => {
       GM_xmlhttpRequest({
         method:'POST', url: SG_PUSH_URL, timeout:15000,
         headers:{'Content-Type':'application/x-www-form-urlencoded'},
         data: body,
-        onload: r => { if (r.status < 200 || r.status >= 300) return rej(new Error('HTTP '+r.status)); res(r.responseText); },
+        onload: r => { if (r.status === 403) sgTrip(SG_PUSH_URL); if (r.status < 200 || r.status >= 300) return rej(new Error('HTTP '+r.status)); res(r.responseText); },
         onerror:   () => rej(new Error('network')),
         ontimeout: () => rej(new Error('timeout'))
       });
@@ -7094,6 +7204,7 @@ try { (function () {
   const FLEET_INTERVAL_MS = 5 * 60 * 1000; // same cadence as the SG push above
   async function maybeFleetCheckin() {
     if (!fleet.on || !fleet.group.trim() || !fleet.token.trim() || isHalted()) return;
+    if (sgBlocked(FLEET_URL)) return;   // 403 earlier — see sgTrip (2000.356)
     const last = parseInt(localStorage.getItem('cbFleetLast') || '0', 10);
     const jitter = 0.75 + Math.random() * 0.5;
     if (Date.now() - last < FLEET_INTERVAL_MS * jitter) return;
@@ -7132,7 +7243,7 @@ try { (function () {
         method:'POST', url: FLEET_URL, timeout:15000,
         headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer ' + fleet.token.trim() },
         data: JSON.stringify(payload),
-        onload:  r => { console.log(`${APP_TAG}[FLEET] check-in sent — HTTP ${r.status}:`, (r.responseText||'').substring(0,200)); resolve(); },
+        onload:  r => { if (r.status === 403) sgTrip(FLEET_URL); console.log(`${APP_TAG}[FLEET] check-in sent — HTTP ${r.status}:`, (r.responseText||'').substring(0,200)); resolve(); },
         onerror: () => { console.warn(`${APP_TAG}[FLEET] check-in failed: network`); resolve(); },
         ontimeout: () => { console.warn(`${APP_TAG}[FLEET] check-in failed: timeout`); resolve(); }
       });
@@ -7273,12 +7384,47 @@ try { (function () {
   let sgAllied  = sgReadList('cbSgAllied', []);
   let sgWatched = sgReadList('cbSgWatched', []);
 
+  /* A 403 FROM STARVINGGEEKS STOPS REQUESTS TO THAT HOST (2000.356, the owner's
+   * 4.20.302 tmnSGTrip). 403 means "your IP is not allowed" — retrying every
+   * 30s–5min only adds refused requests from a blocked IP. Per host, so a bad
+   * Fleet token (helper.starvinggeeks.net) cannot stop the lists. Lifted when:
+   * the access check (deliberately exempt) sees access GRANTED again, ALL is
+   * switched back on, or after 6 hours, so it can never stay dead silently. */
+  const LS_SG_BLOCKED = 'cbSgBlocked';          // { host: at, … }
+  const SG_BLOCK_MAX_MS = 6 * 3600000;
+  const sgHost = url => { try { return new URL(url).hostname.toLowerCase(); } catch(_) { return ''; } };
+  function sgBlockedMap() {
+    let m = {}; try { m = JSON.parse(localStorage.getItem(LS_SG_BLOCKED) || '{}') || {}; } catch(_) {}
+    let changed = false;
+    for (const h of Object.keys(m)) if (Date.now() - (Number(m[h]) || 0) > SG_BLOCK_MAX_MS) { delete m[h]; changed = true; }
+    if (changed) { try { localStorage.setItem(LS_SG_BLOCKED, JSON.stringify(m)); } catch(_){} }
+    return m;
+  }
+  function sgBlocked(url) { const h = sgHost(url); return !!h && !!sgBlockedMap()[h]; }
+  function sgTrip(url) {
+    const h = sgHost(url); if (!h) return;
+    const m = sgBlockedMap(); if (m[h]) return;
+    m[h] = Date.now();
+    try { localStorage.setItem(LS_SG_BLOCKED, JSON.stringify(m)); } catch(_){}
+    console.warn(`${APP_TAG}[SG] ${h} answered 403 (not allowed) — no more requests to it until access is granted again, ALL is switched back on, or 6 hours pass`);
+    try { renderSgStatusUI(); } catch(_){}
+  }
+  function sgUnblock(host) {
+    const m = sgBlockedMap();
+    if (host ? !m[host] : !Object.keys(m).length) return;
+    if (host) delete m[host]; else for (const h of Object.keys(m)) delete m[h];
+    try { localStorage.setItem(LS_SG_BLOCKED, JSON.stringify(m)); } catch(_){}
+    console.log(`${APP_TAG}[SG] requests to ${host || 'Starvinggeeks'} resumed`);
+  }
+
   function sgGetJson(url) {
+    if (sgBlocked(url)) return Promise.reject(new Error('paused after a 403'));
     return new Promise((res, rej) => {
       GM_xmlhttpRequest({
         method:'GET', url, timeout:15000,
         headers:{'Cache-Control':'no-cache'},
         onload: r => {
+          if (r.status === 403) sgTrip(url);
           if (r.status < 200 || r.status >= 300) return rej(new Error('HTTP ' + r.status));
           try { res(JSON.parse(r.responseText)); } catch(e) { rej(new Error('bad JSON')); }
         },
@@ -7298,6 +7444,7 @@ try { (function () {
   let _sgFetching = false;
   async function fetchSgLists(force) {
     if (!sgCfg.on || _sgFetching) return;
+    if (sgBlocked(SG_SAFE_URL)) return;   // 403 earlier — see sgTrip (2000.356)
     /* THE THROTTLE USED TO BLOCK ON AN ATTEMPT, NOT A SUCCESS (2000.269).
      *
      * This is why the colours only appeared after toggling the switch off and on.
@@ -7368,6 +7515,7 @@ try { (function () {
 
   function getSgState() {
     if (!sgCfg.on) return { state:'off', label:'OFF', colour:'var(--jb-text-ter)' };
+    if (sgBlocked(SG_SAFE_URL)) return { state:'stale', label:'paused (403)', colour:'var(--jb-danger)' };
     const now = Date.now();
     const lastOk = sgReadStamp('cbSgLastOk', 0);
     const lastTry = sgReadStamp('cbSgLastTry', 0);
@@ -7441,6 +7589,7 @@ try { (function () {
     const finish = rec => {
       _sgAccessBusy = false;
       try { localStorage.setItem(LS_SG_ACCESS, JSON.stringify(rec)); } catch(_){}
+      if (rec.ok && rec.granted) sgUnblock(sgHost(SG_ACCESS_URL));   // allowed again — lift a 403 pause (2000.356)
       if (rec.ok && rec.granted && !(prev && prev.ok && prev.granted)) {
         console.log(`${APP_TAG}[SG] Access GRANTED for ${rec.ip} — refreshing the lists now`);
         try { fetchSgLists(true); } catch(_){}
@@ -7887,6 +8036,13 @@ try { (function () {
     const raw = document.body.textContent || '';
     const txt = raw.toLowerCase();
     if (txt.includes('you are in jail') || txt.includes('you have been jailed')) {
+      /* An OC/DTM accept that landed in jail: keep the invite (2000.356). Has to be
+       * HERE — init() calls this on page load and sends us to jail.aspx within a
+       * second, before handleOcPage / handleDtmPage ever see the page. */
+      try {
+        if (localStorage.getItem('cbPendOcHandle') === 'true') inviteJailRequeue('oc');
+        else if (localStorage.getItem('cbPendDtmHandle') === 'true') inviteJailRequeue('dtm');
+      } catch(_){}
       noteJailSentence(raw);   // the page states how long — record it
       const was = st.inJail; st.inJail = true;
       if (!was) { if (st.action && !st.pending) st.pending = st.action; st.acting = false; st.action = ''; st.refresh = true; GM_setValue('cbActStart',0); saveSt(); setTimeout(() => { window.location.href = '/authenticated/jail.aspx?'+Date.now(); }, 1000); }
@@ -8288,6 +8444,17 @@ try { (function () {
     }
     // Drop anything excluded (pickpocket) before a pick is even considered.
     avail = avail.filter(c => crimeAllowed(c.id, c.btn));
+    /* Prefer buttons that are actually SHOWN (2000.356, the owner's 4.20.302
+     * isCrimeBtnUsable): enabled-but-hidden is a click that does nothing. Only a
+     * PREFERENCE — if none is visible but some are enabled, fall back to those as
+     * before, because the game's mobile layout hides/duplicates blocks and the
+     * tablet must never lose crimes over a layout difference. */
+    const shown = b => { try { if (!b.getClientRects().length) return false; const cs = getComputedStyle(b); return cs.visibility !== 'hidden' && cs.display !== 'none'; } catch(_) { return true; } };
+    const vis = avail.filter(c => shown(c.btn));
+    if (vis.length && vis.length < avail.length) {
+      dlog(APP_TAG, `[CRIME] ${avail.length - vis.length} enabled crime button(s) hidden — skipped`);
+      avail = vis;
+    }
     if (!avail.length) {
       actionBlocked('crime', 'lastCrime', 'no enabled crime button on the page');
       return;
@@ -8611,6 +8778,12 @@ try { (function () {
         parts.push(`<span style="color:var(--jb-text-sec)">${icon} ${n}</span>`);
       }
     }
+    // Completed OCs / DTMs today, from the statistics page (2000.356).
+    try {
+      const od = ocDtmDoneToday();
+      if (od.oc)  parts.push(`<span style="color:var(--jb-text-sec)" title="OCs completed today (statistics page)">🕵️ ${od.oc}</span>`);
+      if (od.dtm) parts.push(`<span style="color:var(--jb-text-sec)" title="DTMs completed today (statistics page)">🚚 ${od.dtm}</span>`);
+    } catch(_){}
     row.style.display = parts.length ? 'flex' : 'none';
     el.innerHTML = parts.join(' · ');
     // The settings readout is only worth building while it's on screen.
@@ -10749,6 +10922,7 @@ try { (function () {
             <hr class="jb-sep">
             <div class="jb-sect-title">Daily counts &amp; limits</div>
             <label class="jb-switch jb-mb" title="Counting always runs. This switch only decides whether hitting a limit turns the action off for the rest of the game-day."><input type="checkbox" id="jb-daily-on" ${cfg.dailyLimitOn?'checked':''}> 📅 Enforce the limits below</label>
+            <div class="jb-sub jb-mb" style="color:var(--jb-text-ter);font-size:9px">The game stops giving XP after about <b>160 crimes</b> and <b>2,400 jail busts</b> a game-day; GTA and booze have no cap (the owner's figures, 4.20.302). 0 = no limit.</div>
             <div class="jb-row">
               <label class="jb-label" style="width:46px">👜 Crime</label>
               <input class="jb-input jb-input-sm" type="number" id="jb-daily-crime" value="${cfg.dailyLimitCrime}" min="0" max="10000" step="10">
@@ -12041,7 +12215,7 @@ try { (function () {
     _shadow.querySelector('#jb-booze-sell').addEventListener('change', e => { cfg.boozeSell = Math.max(1,Math.min(300,parseInt(e.target.value,10)||1)); e.target.value = cfg.boozeSell; GM_setValue('cbBoozeSell',cfg.boozeSell); });
     _shadow.querySelector('#jb-jail-int').addEventListener('change', e => { cfg.jailInt = Math.max(1,Math.min(999,parseInt(e.target.value,10)||3)); e.target.value = cfg.jailInt; GM_setValue('cbJailInt',cfg.jailInt); });
     _shadow.querySelector('#jb-jail-limit').addEventListener('change', e => {
-      cfg.jailDailyLimit = Math.max(50, Math.min(4000, parseInt(e.target.value)||2000));
+      cfg.jailDailyLimit = Math.max(50, Math.min(4000, parseInt(e.target.value)||2400));
       e.target.value = cfg.jailDailyLimit;
       GM_setValue('cbJailDailyLimit', cfg.jailDailyLimit);
       // If we're now under the new limit and jail was auto-disabled, re-enable
@@ -14185,6 +14359,9 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
    * Ported from the reference script's tmnStatsRankBarInit (v4.20.270).
    */
   if (_path.includes('/authenticated/statistics.aspx')) {
+    // OC/DTM completed counts, read free from the page you are on (2000.356).
+    const _ocDtmRead = () => { try { noteOcDtmStats(document.body ? document.body.innerHTML : ''); } catch(_){} };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', _ocDtmRead); else _ocDtmRead();
     (function fillStatsRankBar() {
       function fill() {
         try {
@@ -15273,6 +15450,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
               if (!d) return;
               const xp = d.Experience ?? d.experience ?? d.XP ?? d.xp;
               if (xp !== undefined && xp !== null) onExperienceRead(xp, 'api');
+              try { onPstMail(d); } catch(_){}   // the same reply says whether new mail is waiting (2000.356)
             } catch (e) { /* non-JSON / partial — ignore */ }
           }
         });
