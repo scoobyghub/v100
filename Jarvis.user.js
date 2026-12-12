@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.357
+// @version      2000.358
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.357
+/*  Jarvis Bot 2000.358
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -240,7 +240,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.357';
+  const APP_VERSION = '2000.358';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -2409,7 +2409,9 @@ try { (function () {
   // Queue a critical alert: `burst` quick sends `gapMs` apart, then `followups`
   // slower re-pings `followupGapMs` apart as a backstop. Deduped by `key` so the
   // same check isn't queued twice while still pending.
-  function queueCriticalAlert(key, msg, burst=5, gapMs=2000, followups=10, followupGapMs=180000) {
+  // `only` ({tg,nt,dc}) limits the channels — used by the mod message test ALONE
+  // (2000.358). Real ban-risk alerts pass nothing and go everywhere.
+  function queueCriticalAlert(key, msg, burst=5, gapMs=2000, followups=10, followupGapMs=180000, only=null) {
     const q = _loadCrit();
     if (q.some(a => a.key === key)) return; // already pending
     q.push({
@@ -2417,14 +2419,14 @@ try { (function () {
       remaining: Math.max(1, Math.min(10, burst)),
       gapMs,
       followups: Math.max(0, followups),
-      followupGapMs,
+      followupGapMs, only,
       nextAt: Date.now() // first fires immediately on next pump
     });
     _saveCrit(q);
     /* Mirror to Discord ONCE. Sits here rather than in each caller so it covers
      * every ban-risk event by construction — including any added later. Below
      * the `already pending` return above, so a re-queued check can't re-post. */
-    try { discordCriticalAlert(key, msg); } catch(e) { console.warn(APP_TAG, '[DC] critical alert', e); }
+    if (!only || only.dc) try { discordCriticalAlert(key, msg); } catch(e) { console.warn(APP_TAG, '[DC] critical alert', e); }
     pumpCriticalAlerts();
   }
 
@@ -2452,9 +2454,9 @@ try { (function () {
     const now = Date.now();
     for (const a of q) {
       if (a.remaining > 0 && now >= a.nextAt) {
-        sendTg(a.msg, true);        // critical: never dropped
+        if (!a.only || a.only.tg) sendTg(a.msg, true);        // critical: never dropped
         // NTFY (2000.351): the first send and each follow-up, not the quick burst.
-        if (!a.ntDone || a.inFollowup) {
+        if ((!a.only || a.only.nt) && (!a.ntDone || a.inFollowup)) {
           try { ntfyCritical(a.key, a.msg, !!a.inFollowup); } catch(e) { console.warn(APP_TAG, '[NTFY] critical', e); }
           a.ntDone = true;
         }
@@ -3780,6 +3782,27 @@ try { (function () {
   }
   function modTestSave(t) { try { localStorage.setItem(LS_MODTEST, JSON.stringify(t)); } catch(_){} }
 
+  /* WHERE THE TEST GOES (2000.358) — the user's pick, per device, all on by
+   * default. The TEST only: real script checks still go to every channel that is
+   * set up, so an unticked box here can never cost a real one. */
+  const MODTEST_CH = [['tg', 'Telegram'], ['nt', 'NTFY'], ['dc', 'Discord']];
+  function modTestPicks() {
+    const o = {};
+    for (const [k] of MODTEST_CH) o[k] = GM_getValue('cbModTestCh_' + k, true) !== false;
+    return o;
+  }
+  // Which channels a script check could actually use right now.
+  function modTestReady() {
+    return { tg: !!(tg.enabled && tg.token && tg.chat), nt: ntfyConfigured(), dc: !!(dc.critical && dc.thisDevice && dcConfigured()) };
+  }
+  // Picked AND usable. `ch` is the pick as it stood when the button was pressed.
+  function modTestUse(ch) {
+    const p = ch || modTestPicks(), r = modTestReady(), o = {};
+    for (const [k] of MODTEST_CH) o[k] = !!(p[k] && r[k]);
+    return o;
+  }
+  const MODTEST_NOWHERE = 'None of the ticked places is set up and switched on, so the test has nowhere to go';
+
   // Why a real script test could not reach you right now, or ''.
   function modTestBlocker() {
     if (isHalted()) return 'Jarvis is STOPPED, so the inbox is not being read';
@@ -3797,8 +3820,11 @@ try { (function () {
     if (why) {
       modTestSave({ id: now, at: now, due: now, done: true, ok: false, note: `Not started: ${why}. A real script test would be missed too.` });
       setStatus('⚠️ Mod message test not started — ' + why);
+    } else if (!Object.values(modTestUse()).some(Boolean)) {
+      modTestSave({ id: now, at: now, due: now, done: true, ok: false, note: `Not started: ${MODTEST_NOWHERE}.` });
+      setStatus('⚠️ Mod message test not started — tick somewhere for it to go');
     } else {
-      modTestSave({ id: now, at: now, due: now + MODTEST_DELAY_MS, arrived: false, done: false });
+      modTestSave({ id: now, at: now, due: now + MODTEST_DELAY_MS, arrived: false, done: false, ch: modTestPicks() });
       setStatus('🧪 Mod message test — arrives in 30s');
       console.log(`${APP_TAG}[MODTEST] armed — pretend script test arrives in ${MODTEST_DELAY_MS/1000}s`);
     }
@@ -3809,8 +3835,14 @@ try { (function () {
     modTestSave({ ...t, done: true, ok, note, end: Date.now() });
     console[ok ? 'log' : 'warn'](`${APP_TAG}[MODTEST] ${ok ? 'PASSED' : 'FAILED'} — ${note}`);
     if (!ok) {
-      sendTg(`🧪❌ <b>MOD MESSAGE TEST FAILED</b>\n${st.player||'?'} | ${fmtDate()}\n${esc(note)}\nA real script test would have been missed as well.`, true);
-      sendNtfy(`🧪❌ Mod message test FAILED — ${st.player || '?'}`, `${note}\n\nA real script test would have been missed as well.`, 4, ['test_tube'], true);
+      const use = modTestUse(t.ch);
+      if (use.tg) sendTg(`🧪❌ <b>MOD MESSAGE TEST FAILED</b>\n${st.player||'?'} | ${fmtDate()}\n${esc(note)}\nA real script test would have been missed as well.`, true);
+      if (use.nt) sendNtfy(`🧪❌ Mod message test FAILED — ${st.player || '?'}`, `${note}\n\nA real script test would have been missed as well.`, 4, ['test_tube'], true);
+      if (use.dc) {
+        const e = dcBase('🧪❌ Mod message test FAILED', 0x95A5A6);
+        e.description = `${note}\n\nThis was a test. A real script test would have been missed as well.`;
+        sendDiscord(e);
+      }
     }
     renderModTest();
   }
@@ -3856,12 +3888,13 @@ try { (function () {
     if (!t || t.done) return;
     const secs = Math.max(0, Math.round((Date.now() - t.due) / 1000));
     const how = loopHeldReason() || 'running normally';
+    const use = modTestUse(t.ch);
+    if (!Object.values(use).some(Boolean)) { modTestFinish(t, false, MODTEST_NOWHERE); return; }
     queueCriticalAlert('modtest:' + t.id,
       `🧪 <b>THIS IS A TEST — not a real script check</b>\n${st.player||'?'} | ${fmtDate()}\nFrom: ${esc(sender)} (simulated) | ${esc(subject)}\n` +
       `Nothing to answer. Found ${secs}s after it arrived (${esc(how)}).`,
-      5, 2000, 0, 180000);
-    const via = [tg.enabled && tg.token && tg.chat ? 'Telegram ×5' : '', ntfyConfigured() ? 'NTFY' : '',
-                 dc.critical && dc.thisDevice && dcConfigured() ? 'Discord' : ''].filter(Boolean).join(', ');
+      use.tg ? 5 : 1, 2000, 0, 180000, use);
+    const via = MODTEST_CH.filter(([k]) => use[k]).map(([k, n]) => k === 'tg' ? n + ' ×5' : n).join(', ');
     modTestFinish(t, true, `Found ${secs}s after it arrived (${how}). Alert sent to: ${via}. Check it reached you.`);
   }
 
@@ -3869,6 +3902,11 @@ try { (function () {
   function renderModTest() {
     const el = _shadow && _shadow.querySelector('#jb-modtest-state');
     if (!el) return;
+    const ready = modTestReady();
+    for (const [k] of MODTEST_CH) {
+      const n = _shadow.querySelector('#jb-modtest-off-' + k);
+      if (n) n.textContent = ready[k] ? '' : '(not set up / off)';
+    }
     const t = modTestLoad();
     const live = !!t && !t.done;
     if (live && !_modTestIv) _modTestIv = setInterval(renderModTest, 1000);
@@ -11306,9 +11344,13 @@ try { (function () {
             <div class="jb-sub jb-mb" style="color:var(--jb-text-ter);font-size:9px;margin-top:6px">Only <b>ban-risk</b> alerts go here: script tests, staff mail (any mail from ids 1–8), the on-screen staff check and anti-bot messages. One <b>urgent</b> push when it arrives, then a reminder every ~3 min until it is cleared. Nothing else, so the phone only rings when something needs answering.<br>Install the ntfy app, tap <b>+</b> and subscribe to the same topic. <b>Anyone who knows a topic name can read it</b> — use Generate. Each device has its own setting: one topic for all your players is fine (each push names the player), or give each its own.<br>Sends while Jarvis is stopped, like Telegram.</div>
             <hr class="jb-sep">
             <div class="jb-sect-title">Mod message test</div>
+            <div class="jb-sub" style="margin-bottom:3px">Send the test to:</div>
+            <div class="jb-grid jb-mb">
+              ${MODTEST_CH.map(([k, n]) => `<label class="jb-switch"><input type="checkbox" class="jb-modtest-ch" data-ch="${k}" ${modTestPicks()[k]?'checked':''}> ${n} <span class="jb-sub" id="jb-modtest-off-${k}" style="font-size:9px"></span></label>`).join('')}
+            </div>
             <button class="jb-btn" id="jb-modtest">🧪 Send a test script check (30s)</button>
             <div class="jb-sub" id="jb-modtest-state" style="margin-top:4px"></div>
-            <div class="jb-sub jb-mb" style="color:var(--jb-text-ter);font-size:9px;margin-top:6px">Pretends a script test from Marc lands in your inbox 30 seconds from now, so Jarvis has to find it, recognise it and alert you exactly as it would a real one. Every alert says <b>THIS IS A TEST</b>. Close Settings during the 30s to test Jarvis while it plays, or leave it open to test it while held. If it is not found within 10 minutes you are told it failed, and why. No mail is sent to anyone.</div>
+            <div class="jb-sub jb-mb" style="color:var(--jb-text-ter);font-size:9px;margin-top:6px">Pretends a script test from Marc lands in your inbox 30 seconds from now, so Jarvis has to find it, recognise it and alert you exactly as it would a real one. Every alert says <b>THIS IS A TEST</b>. Close Settings during the 30s to test Jarvis while it plays, or leave it open to test it while held. If it is not found within 10 minutes you are told it failed, and why. No mail is sent to anyone. <b>The ticks above are for the test only</b>: a real script check still goes everywhere you have set up.</div>
             <hr class="jb-sep">
             <div class="jb-sect-title">Ready reminders</div>
             <div class="jb-sub jb-mb" style="color:var(--jb-text-ter);font-size:9px">The OC/DTM ready alert fires once. Miss it and a finished 2h cooldown can sit unused all evening with nothing to say so. These re-ping while it is <b>still</b> ready, and stop the moment you use it.</div>
@@ -12777,6 +12819,11 @@ try { (function () {
     // --- Mod message test (2000.357) ---
     { const t = _shadow.querySelector('#jb-modtest');
       if (t) t.addEventListener('click', modTestStart); }
+    _shadow.querySelectorAll('.jb-modtest-ch').forEach(cb => cb.addEventListener('change', e =>
+      GM_setValue('cbModTestCh_' + e.target.dataset.ch, e.target.checked)));
+    // Any change in this tab can switch a channel on or off — keep the "not set up" notes true.
+    { const pane = _shadow.querySelector('.jb-pane[data-pane="alerts"]');
+      if (pane) for (const ev of ['change', 'input']) pane.addEventListener(ev, () => renderModTest()); }
     renderModTest();
 
     // --- Hold HQ (panic) ---
