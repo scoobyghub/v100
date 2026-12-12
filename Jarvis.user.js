@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.358
+// @version      2000.359
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.358
+/*  Jarvis Bot 2000.359
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -240,7 +240,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.358';
+  const APP_VERSION = '2000.359';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -3425,10 +3425,10 @@ try { (function () {
       })),
       lastStop: (() => { try { const h = GM_getValue('cbHaltInfo', null); return h ? `${tm(h.at)}  ${h.reason}  on ${h.page || '?'}` : 'never recorded'; } catch (_) { return '?'; } })(),
       sessionFalseAlarms: J('cbSessionFalseAlarms', []).map(f => `${tm(f.at)}  ${f.src}`),
-      // 2000.355: when the inbox was last actually read, and the staff watermark.
+      // 2000.355: when the inbox was last actually read, and which staff mails were dealt with.
       mail: (() => { try {
         const ic = mailIconState();
-        return `last inbox read ${tm(localStorage.getItem('cbLastMailFetch'))} · icon ${ic.known ? (ic.has ? 'UNREAD ' + ic.ct : 'none') : 'not found'} · staff watermark ${Math.max(Number(GM_getValue('cbLastScriptTestId', 0)) || 0, Number(GM_getValue('cbLastStaffMailId', 0)) || 0)}`;
+        return `last inbox read ${tm(localStorage.getItem('cbLastMailFetch'))} · icon ${ic.known ? (ic.has ? 'UNREAD ' + ic.ct : 'none') : 'not found'} · staff mails handled: ${Object.entries(staffSeenLoad() || {}).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k]) => k).join(', ') || 'none'} · new-mail marker ${GM_getValue('cbLastNotifiedId', null)}`;
       } catch (_) { return '?'; } })(),
       modMessageTest: (() => { const t = modTestLoad(); return !t ? 'never run' : t.done ? `${t.ok ? 'PASSED' : 'FAILED'} ${tm(t.end || t.at)} — ${t.note}` : `pending, due ${tm(t.due)}`; })(),
       pendingCriticalAlerts: J('cbCritAlerts', []).map(c => `${c.key}  (${String(c.msg || '').replace(/<[^>]+>/g, '').slice(0, 120)})`),
@@ -3764,8 +3764,8 @@ try { (function () {
    *     really fetches the inbox, and checkMail adds ONE extra row to what came
    *     back, in the game's own markup with a disguised subject;
    *   · the same recognition, gates and critical-alert queue do the rest.
-   * Two things differ on purpose. It NEVER raises the staff watermarks — a made-up
-   * id there would silence the next real script test — and it sends the 5× burst
+   * Two things differ on purpose. It is NEVER added to the staff mails handled — its
+   * id is the next real mail's, which that would silence — and it sends the 5× burst
    * with no 3-minute follow-ups, since there is nothing to answer.
    *
    * Nothing is sent to the game beyond that one inbox read. If the row is not
@@ -3870,7 +3870,7 @@ try { (function () {
   }
 
   // The pretend inbox row, or null. Same markup as a live one (2000.347 notes).
-  function modTestRow(doc) {
+  function modTestRow(doc, id) {
     const t = modTestLoad();
     if (!t || t.done || !t.arrived) return null;
     const when = new Date().toLocaleString('en-GB', { timeZone: 'Europe/Amsterdam' })
@@ -3878,7 +3878,7 @@ try { (function () {
     const tr = doc.createElement('tr');
     tr.className = 'GridRow';
     tr.innerHTML = `<td><div class="mobileOnly"><fieldset><legend><a href="profile.aspx?id=${STAFF_IDS.marc}">Marc</a> ` +
-      `<span class="TMNBlackFont">[${when}]</span></legend><a href="mailbox.aspx?p=m&amp;id=${t.id}">Sscr1pt t3st</a></fieldset></div></td>`;
+      `<span class="TMNBlackFont">[${when}]</span></legend><a href="mailbox.aspx?p=m&amp;id=${id}">Sscr1pt t3st</a></fieldset></div></td>`;
     return tr;
   }
 
@@ -5772,7 +5772,7 @@ try { (function () {
   const GM_TIMEOUT       = 20000;
   const INVITE_STALE     = 15*60*1000;
   const SCRIPT_TEST_STALE= 5*60*1000;   // no longer gates script-test alerts (2000.347) — see checkMail
-  const STAFF_MAIL_MAX_AGE = 6*3600*1000; // sanity ceiling only; the watermark does the real work
+  const STAFF_MAIL_MAX_AGE = 6*3600*1000; // sanity ceiling only; cbStaffSeen does the real work
 
   /* === INVITE SUBJECT MATCHING (2000.241) ===
    * These two patterns were asymmetric, and OC was the loser. DTM accepted
@@ -6013,6 +6013,82 @@ try { (function () {
   function wasAlerted(kind, id) { if (!id) return false; const o = _loadAlerted(); const t = o[`${kind}:${id}`]; return typeof t === 'number' && (Date.now()-t) < ALERT_TTL; }
   function markAlerted(kind, id) { if (!id) return; const o = _loadAlerted(); o[`${kind}:${id}`] = Date.now(); _saveAlerted(o); }
 
+  /* === MAIL IDS RESTART EVERY ROUND (2000.359) ===
+   * Every "already dealt with" marker here was a HIGHEST MAIL ID, kept for ever.
+   * Ids go back to the bottom when a round resets, and nothing ever lowered the
+   * markers — so on any install older than the round, every new mail read as old.
+   * Seen live on MSI: staff marker 2460398 (last round), Marc's mails 456374 and
+   * 457423 — skipped without a word, and the plain New Mail with them.
+   * Staff mail no longer uses a marker: it remembers each mail it has handled, by
+   * id AND date. The rest (new mail, payout, witness, shot) keep theirs, repaired
+   * by healMailMarkers when the number cannot belong to this round. */
+  const LS_STAFF_SEEN = 'cbStaffSeen';
+  const STAFF_SEEN_TTL = 30*24*3600*1000;
+  const MAIL_FRESH_MS = 15*60*1000;
+  const MAIL_MARKERS = ['cbLastNotifiedId', 'cbLastPayoutMailId', 'cbLastWitnessMailId', 'cbLastShotMailId'];
+
+  // Real age from the game's Amsterdam clock, or null if the row has no date.
+  function mailRowAge(txt) {
+    const m = String(txt).match(/(\d{1,2})[-\/](\d{1,2})[-\/](\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+    if (!m) return null;
+    const t = amsterdamWallclockToTs(+m[3], +m[2], +m[1], +m[4], +m[5], +(m[6]||0));
+    return isFinite(t) ? Date.now() - t : null;
+  }
+  function mailRowId(r) {
+    const a = [...r.querySelectorAll('a[href*="mailbox.aspx"]')].find(x => /[?&]id=\d+/i.test(x.getAttribute('href')||''));
+    return a ? parseInt(parseMailId(a.getAttribute('href')||''), 10) || 0 : 0;
+  }
+  function staffMailKey(id, txt) {
+    const m = String(txt).match(/\d{1,2}[-\/]\d{1,2}[-\/]\d{4}/);   // the day only: a clock change must not re-alert
+    return id + '|' + (m ? m[0] : 'undated');
+  }
+  function staffSeenLoad() {
+    try { const o = JSON.parse(localStorage.getItem(LS_STAFF_SEEN) || 'null'); return o && typeof o === 'object' && !Array.isArray(o) ? o : null; }
+    catch(_) { return null; }
+  }
+  function staffSeenSave(o) {
+    const now = Date.now();
+    const keep = Object.entries(o).filter(([, t]) => now - (Number(t) || 0) < STAFF_SEEN_TTL).sort((a, b) => b[1] - a[1]).slice(0, 300);
+    try { localStorage.setItem(LS_STAFF_SEEN, JSON.stringify(Object.fromEntries(keep))); } catch(_){}
+  }
+  function staffMailMark(key) { const o = staffSeenLoad() || {}; o[key] = Date.now(); staffSeenSave(o); }
+
+  /* First run with the list: what is already in the inbox must not set off a burst.
+   * Where the old marker still belongs to this round, trust it exactly; otherwise
+   * anything over 15 minutes old counts as dealt with and newer mail still alerts. */
+  function staffSeenSeed(rows) {
+    if (staffSeenLoad() || !rows.length) return;
+    const wm = Math.max(Number(GM_getValue('cbLastScriptTestId', 0)) || 0, Number(GM_getValue('cbLastStaffMailId', 0)) || 0);
+    const usable = wm > 0 && wm <= Math.max(...rows.map(mailRowId));
+    const o = {};
+    for (const r of rows) {
+      const id = mailRowId(r), txt = (r.textContent||'').trim(), age = mailRowAge(txt);
+      if (id && (usable ? id <= wm : (age === null || age > MAIL_FRESH_MS))) o[staffMailKey(id, txt)] = Date.now();
+    }
+    staffSeenSave(o);
+    console.log(`${APP_TAG}[MAIL] staff-mail list started: ${Object.keys(o).length} of ${rows.length} inbox mail(s) counted as already dealt with`);
+  }
+
+  /* A marker is from an earlier round when the inbox holds mail from the last day
+   * and the marker is still far above all of it. The game hands out roughly 1,000
+   * ids an hour, so deleting your newest mail cannot open a gap this size. */
+  function healMailMarkers(rows) {
+    let max = 0, maxAge = null, oldMax = 0;
+    for (const r of rows) {
+      const id = mailRowId(r), age = mailRowAge(r.textContent||'');
+      if (id > max) { max = id; maxAge = age; }
+      if ((age === null || age > MAIL_FRESH_MS) && id > oldMax) oldMax = id;
+    }
+    if (!max || maxAge === null || maxAge > 24*3600*1000) return;
+    for (const k of MAIL_MARKERS) {
+      const v = Number(GM_getValue(k, null)) || 0;
+      if (v - max > 60000) {
+        GM_setValue(k, oldMax);
+        console.warn(`${APP_TAG}[MAIL] ${k} was ${v}, left over from an earlier round (newest mail here is ${max}) — reset to ${oldMax}`);
+      }
+    }
+  }
+
   let _mailBusy = false;
 
   // opts.staffOnly (2000.355): staff / script-test mail ONLY — see staffMailWhileHeld.
@@ -6050,37 +6126,19 @@ try { (function () {
           console.warn(`${APP_TAG}[MAIL] #ctl00_main_gridMail missing on the inbox — using ${rows.length} row(s) found by their mail links`);
         }
       }
+      healMailMarkers(rows);
+      staffSeenSeed(rows);
+      const staffSeen = staffSeenLoad() || {};
+
       /* The new-mail watermark as it stood BEFORE this poll. Rows are newest
        * first, and comparing each against a watermark the first row had already
        * raised meant two mails arriving inside one poll only ever alerted once. */
       const mailBase = GM_getValue('cbLastNotifiedId', null);
-      let _rowsMax = null;
-      const rowsMaxId = () => {
-        if (_rowsMax !== null) return _rowsMax;
-        let maxId = 0;
-        for (const row of rows) {
-          const rl = [...row.querySelectorAll('a[href*="mailbox.aspx"]')].find(a => /[?&]id=\d+/i.test(a.getAttribute('href')||''));
-          if (rl) { const rid = parseInt(parseMailId(rl.getAttribute('href')||''),10)||0; if (rid > maxId) maxId = rid; }
-        }
-        return (_rowsMax = maxId);
-      };
-      /* One-time (2000.347): the script-test gate moved from "under 5 min old"
-       * to a watermark, and cbLastScriptTestId is 0 on most installs — so without
-       * this the first poll after updating would alert on every old staff mail in
-       * the inbox. Lift both watermarks to the newest mail present, once. */
-      if (rows.length && !GM_getValue('cbStaffWm347', false)) {
-        const mx = rowsMaxId();
-        if (mx > (Number(GM_getValue('cbLastScriptTestId', 0)) || 0)) GM_setValue('cbLastScriptTestId', mx);
-        const ls = GM_getValue('cbLastStaffMailId', null);
-        if (ls === null || mx > (Number(ls) || 0)) GM_setValue('cbLastStaffMailId', mx);
-        GM_setValue('cbStaffWm347', true);
-        console.log(`${APP_TAG}[MAIL] staff / script-test watermark set at mail ${mx} — alerts from the next one`);
-      }
-      const staffWmAtStart = Math.max(Number(GM_getValue('cbLastScriptTestId', 0)) || 0, Number(GM_getValue('cbLastStaffMailId', 0)) || 0);
-
       /* The mod message test's pretend row (2000.357). Kept OUT of `rows`, so its
-       * made-up id can never reach rowsMaxId() or any watermark. */
-      const testRow = modTestRow(doc);
+       * made-up id can never reach a marker. Its id is the one a real mail would
+       * get next (2000.359): it used to be a timestamp, which beat any marker, so
+       * the test passed on a device that was skipping every real mod mail. */
+      const testRow = modTestRow(doc, rows.reduce((m, r) => Math.max(m, mailRowId(r)), 0) + 1);
       for (const r of testRow ? [testRow, ...rows] : rows) {
         const isTest = r === testRow;
         const link = [...r.querySelectorAll('a[href*="mailbox.aspx"]')].find(a => /[?&]id=\d+/i.test(a.getAttribute('href')||''));
@@ -6094,7 +6152,7 @@ try { (function () {
         let sender = 'Unknown', subject = 'No subject';
 
         // Check if this is from staff via profile link ID
-        const isFromStaff = isStaffRow(r);
+        let isFromStaff = isStaffRow(r);
 
         // Extract sender
         const profLink = r.querySelector('a[href*="profile.aspx"]');
@@ -6118,6 +6176,13 @@ try { (function () {
           const cl = cells[i].querySelector('a[href*="mailbox.aspx"]');
           if (cl) { subject = (cl.textContent||cells[i].textContent||'').trim()||subject; break; }
         }
+
+        /* An automatic notice from the System account (id 1) is not a moderator
+         * writing to you (2000.359). Only the kinds recognised here; anything else
+         * from System, and everything from ids 2–8, still always alerts. */
+        const autoNotice = sender.toLowerCase() === 'system' &&
+          [OC_DONE_RE, DTM_DONE_RE, WITNESS_RE, SHOT_RE, OC_INVITE_RE, DTM_INVITE_RE, /rank\s*-?\s*up|kicked\s+from/i].some(re => re.test(subject));
+        if (autoNotice) isFromStaff = false;
 
         /* OC/DTM completion notification — the signal that a payout has landed.
          * Recorded, then deliberately FALLS THROUGH: it's a real game message and
@@ -6254,15 +6319,15 @@ try { (function () {
          *    staff mail whose text happened to read like an OC/DTM invite (e.g.
          *    "…your mission"), so it never reached the staff check at all.
          * Script-test subjects from anyone, and mod names with a staff keyword, are
-         * kept as before. Gate is the highest-id watermark AS IT STOOD AT THE START
-         * OF THIS POLL (two staff mails in one poll both alert — the old live
-         * watermark let only the newest through), plus the 6h sanity ceiling.
+         * kept as before. Gate is the list of staff mails already handled, by id and
+         * date (2000.359 — see MAIL IDS RESTART EVERY ROUND), plus the 6h ceiling.
          * Every outcome is logged under [MAIL]. */
-        const nIdS = parseInt(mailId,10)||0;
+        const sKey = staffMailKey(mailId, rowTxt);
+        const staffDone = !isTest && !!staffSeen[sKey];
         const stSubj = isScriptTestSubject(subject, rowTxt);
-        const byName = !isFromStaff && (isSqlStipeSender(sender) || hasStaffSignal(sender, subject, rowTxt));
+        const byName = !isFromStaff && !autoNotice && (isSqlStipeSender(sender) || hasStaffSignal(sender, subject, rowTxt));
         let staffAlerted = false;
-        if (nIdS > staffWmAtStart && (isFromStaff || stSubj || byName)) {
+        if (!staffDone && (isFromStaff || stSubj || byName)) {
           // A staff id (1–8) needs NOTHING but Telegram — not either switch (user: "always").
           // NTFY carries only these, so it always wants them (2000.351).
           const wants = isFromStaff || ntfyConfigured() ? true : stSubj ? tg.scriptTest : tg.staffMail;
@@ -6271,10 +6336,9 @@ try { (function () {
               console.warn(`${APP_TAG}[MAIL] mail ${mailId} from ${sender} ("${subject}") looks like STAFF / a script test, but NO alert is sent: ` +
                 (!critAlertsOn() ? 'Telegram and NTFY are both off' : stSubj ? '"Script test" is off' : '"Staff mail 5x" is off'));
           } else {
-            // Raise both watermarks (monotonic) so neither branch re-alerts next poll.
-            // Never for the test row: its id is made up and would silence real mail.
-            if (!isTest) for (const k of ['cbLastScriptTestId', 'cbLastStaffMailId'])
-              if (nIdS > (Number(GM_getValue(k, 0)) || 0)) GM_setValue(k, nIdS);
+            // Remember it so the next poll stays quiet. Never the test row: its id is
+            // the one the next real mail will have.
+            if (!isTest) staffMailMark(sKey);
             const ts = parseTmnDate(rowTxt);
             if (isOlderThan(ts, STAFF_MAIL_MAX_AGE)) {
               console.warn(`${APP_TAG}[MAIL] staff mail ${mailId} from ${sender} is over ${STAFF_MAIL_MAX_AGE/3600000}h old — not alerted`);
@@ -6287,8 +6351,8 @@ try { (function () {
               // Not seen as a script test: reported as FAILED below, never sent as a real STAFF MAIL.
             } else {
               console.log(`${APP_TAG}[MAIL] STAFF mail ${mailId} from ${sender} ("${subject}")${isFromStaff ? ' [staff id]' : ''} — alerting 5×`);
-              /* QUEUE FIRST, fetch the body AFTER (2000.350). The watermark is
-               * already raised above, and this used to `await fetchMailBody`
+              /* QUEUE FIRST, fetch the body AFTER (2000.350). The mail is
+               * already marked handled above, and this used to `await fetchMailBody`
                * BEFORE queuing — Jarvis navigates every few seconds, so a page
                * change during that fetch lost the 5× for good while the plain
                * "New Mail" (no such watermark) still went out on the next poll.
@@ -6377,7 +6441,7 @@ try { (function () {
         // Staff mail already alerted above (5×) — not a plain "New Mail" as well.
         if (staffAlerted) continue;
         // …or on an earlier poll (that page may have died mid body-fetch after queuing it).
-        if ((isFromStaff || stSubj || byName) && nIdS <= staffWmAtStart) continue;
+        if ((isFromStaff || stSubj || byName) && staffDone) continue;
 
         // Regular mail notification
         if (tg.enabled && tg.messages) {
