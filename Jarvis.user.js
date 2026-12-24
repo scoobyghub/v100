@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.360
+// @version      2000.361
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.360
+/*  Jarvis Bot 2000.361
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -240,7 +240,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.360';
+  const APP_VERSION = '2000.361';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -4679,6 +4679,41 @@ try { (function () {
 
   /* === SCRIPT CHECK MONITOR === */
 
+  /* ⚠️ THE SCRIPT-TEST PAGE CARRIES A TRAP BUTTON (2000.361, from 4.20.324).
+   * A hidden "Claim ownership!" button whose id is made to look like the real
+   * one — btnSubmlt (with an L), btnSubmi7, or honey/decoy ids. Pressing it
+   * flags the account as a bot. The real button may also be
+   * #ctl00_main_Claim_btnSubmit on the newer variant of the page.
+   * Auto-Resume used to fall back to the FIRST submit button on the page when
+   * #ctl00_main_MyScriptTest_btnSubmit was absent — on that variant, possibly
+   * the trap. Now: known real ids only, or a visible non-decoy button whose
+   * text is exactly "Submit"/"Verify". Anything else → press nothing and say so. */
+  const SC_DECOY_RE = /btnSubmlt|btnSubmi7|honey|decoy|trap/i;
+  function scDecoy(el) {
+    const s = `${el && el.id || ''} ${el && el.name || ''} ${el && el.className || ''}`;
+    return SC_DECOY_RE.test(s) || /claim\s*ownership/i.test((el && (el.value || el.textContent)) || '');
+  }
+  function scVisible(el) {
+    try {
+      for (let n = el, d = 0; n && n.nodeType === 1 && d < 15; n = n.parentElement, d++) {
+        if (n.hidden) return false;
+        const cs = window.getComputedStyle(n);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+      }
+      const r = el.getBoundingClientRect();
+      return r.width > 2 && r.height > 2;
+    } catch (_) { return false; }   // can't tell → treat as hidden
+  }
+  function scSafeButton(el) { return !!el && !scDecoy(el) && scVisible(el); }
+  function scSubmitButton() {
+    for (const id of ['ctl00_main_MyScriptTest_btnSubmit', 'ctl00_main_myScriptTest_btnSubmit', 'ctl00_main_Claim_btnSubmit', 'ctl00_main_btnVerify']) {
+      const b = document.getElementById(id);
+      if (b && !b.disabled && scSafeButton(b)) return b;
+    }
+    return [...document.querySelectorAll('input[type="submit"],button')]
+      .find(b => !b.disabled && scSafeButton(b) && /^\s*(submit|verify)\s*$/i.test(b.value || b.textContent || '')) || null;
+  }
+
   let _scActive = false, _scSubmitted = false;
 
   function startScMonitor() {
@@ -4695,12 +4730,16 @@ try { (function () {
       const tok = resp?.value?.trim();
       if (tok && tok.length > 0 && !_scSubmitted) {
         _scSubmitted = true;
-        const btn = document.querySelector('#ctl00_main_MyScriptTest_btnSubmit') ||
-                    document.querySelector('#ctl00_main_btnVerify') ||
-                    document.querySelector('input[type="submit"], button[type="submit"]') ||
-                    [...document.querySelectorAll('input,button')].find(b =>
-                      (b.value||b.textContent||'').toLowerCase().match(/verify|submit/));
-        if (btn && !btn.disabled) setTimeout(() => btn.click(), 3000 + Math.random()*2000);
+        const btn = scSubmitButton();
+        if (btn) {
+          console.log(`${APP_TAG}[SCRIPTCHECK] captcha solved — pressing ${btn.id || btn.name || '(no id)'} "${(btn.value || btn.textContent || '').trim()}"`);
+          // Re-checked at click time: the page can change in the 3–5s wait.
+          setTimeout(() => { if (scSafeButton(btn) && !btn.disabled) btn.click(); }, 3000 + Math.random()*2000);
+        } else {
+          console.warn(`${APP_TAG}[SCRIPTCHECK] captcha solved but no safe Submit button found — NOT pressing anything. Buttons on the page: ` +
+            [...document.querySelectorAll('input[type="submit"],input[type="button"],button')].map(b => `${b.id || b.name || '?'}="${(b.value || b.textContent || '').trim()}"${scDecoy(b) ? ' [DECOY]' : ''}${scVisible(b) ? '' : ' [hidden]'}`).join(', '));
+          setStatus('Script Check — solved, press Submit yourself');
+        }
       }
     }, 1500);
     setTimeout(() => { if (_scActive) { clearInterval(iv); _scActive = false; } }, 600000);
@@ -9689,7 +9728,10 @@ try { (function () {
     let dmg = 0;
     const pm = txt.match(/(\d{1,3})\s*%/);
     if (pm) dmg = Math.max(0, Math.min(100, parseInt(pm[1],10)||0));
-    return { name, dmg, parsed:!!pm, cb:row?row.querySelector('input[type="checkbox"]'):null, txt };
+    // children[5] = "City - Country" (4.20.324). Anything not shaped like that → '' (fail open).
+    const lm = ((cells[5] && cells[5].textContent) || '').replace(/\s+/g,' ').trim().match(/^([A-Za-z][A-Za-z .'’]*?)\s+-\s+[A-Za-z]/);
+    const city = lm ? lm[1].trim().toLowerCase() : '';
+    return { name, dmg, parsed:!!pm, cb:row?row.querySelector('input[type="checkbox"]'):null, txt, city };
   }
 
   // Gifted model cooldown
@@ -9716,27 +9758,132 @@ try { (function () {
     tgMsg('crusher', `⚙️ <b>Crusher Off</b>\n${st.player||'?'} | ${reason}`);
   }
 
+  /* === MULTI-PAGE GARAGE + CITY FILTER (2000.361, from 4.20.324) ===
+   * Three faults in the old doGarage, all found by the 4.20.324 survey:
+   *  1. It read PAGE 1 ONLY. The grid pages (ASP.NET pager, `Page$N` postback
+   *     links in a td[colspan] row), so cars on pages 2+ were never sold,
+   *     crushed or repaired.
+   *  2. It ignored the CITY. The garage lists cars in every city, but only the
+   *     ones in the city you are standing in can be acted on (children[5] =
+   *     "City - Country"). Ticking a car elsewhere wasted the action — and a
+   *     crusher refusal of one was recorded as "gifted", hiding a good car for
+   *     30 min.
+   *  3. After every click it navigated to crimes.aspx after 1.2–3s — on a
+   *     POSTBACK, which that navigation can cancel (the 286 jail fault, the 335
+   *     ads fault). And so it managed one action per garageInt (5 min).
+   * Now one PASS walks pages 1..GARAGE_MAX_PAGES (the reference's default 4):
+   * act on the current page and let the postback reload it, move to the next
+   * page by its pager link when there is nothing left to do here, finish when
+   * there are no more pages. State lives in localStorage (a page lives
+   * seconds). A pass is time-boxed (GARAGE_PASS_MS) so it can never hold the
+   * loop, and the same-cars check stops a postback that did nothing from
+   * being re-sent in a loop. */
+  const LS_GAR_PASS = 'cbGaragePass';      // {start, want, seen}
+  const LS_GAR_SIG  = 'cbGarageActSig';    // {sig, at} — cars on the page when we last acted
+  const GARAGE_MAX_PAGES = 4;
+  const GARAGE_PASS_MS = 3 * 60 * 1000;
+  function garPass() {
+    try {
+      const p = JSON.parse(localStorage.getItem(LS_GAR_PASS) || 'null');
+      if (p && p.start && Date.now() - p.start < GARAGE_PASS_MS) return p;
+    } catch(_){}
+    return null;
+  }
+  function garagePassActive() { return !!(st.garage && garPass()); }
+  function garSavePass(p) { try { localStorage.setItem(LS_GAR_PASS, JSON.stringify(p)); } catch(_){} }
+  function garEndPass(why) {
+    if (localStorage.getItem(LS_GAR_PASS)) console.log(`${APP_TAG}[GARAGE] Pass finished — ${why}`);
+    localStorage.removeItem(LS_GAR_PASS);
+    st.acting = false; st.action = ''; st.lastGarage = Date.now(); GM_setValue('cbActStart',0); saveSt();
+  }
+  function garagePager(table) {
+    const hasPg = td => td.querySelector('a[href*="Page$"]');
+    let cell = [...table.querySelectorAll('td[colspan]')].find(hasPg)
+            || [...document.querySelectorAll('td[colspan]')].find(hasPg);
+    if (!cell) return { cur: 1, links: [] };
+    const span = [...cell.querySelectorAll('span')].find(s => /^\d+$/.test((s.textContent || '').trim()));
+    const cur = span ? parseInt(span.textContent.trim(), 10) : 1;
+    const links = [...cell.querySelectorAll('a[href*="Page$"]')]
+      .map(a => ({ a, n: parseInt(((a.getAttribute('href') || '').match(/Page\$(\d+)/) || [])[1], 10) || 0 }))
+      .filter(x => x.n > 0);
+    return { cur, links };
+  }
+  function garHereCity() { return (getCurCity() || '').split(' - ')[0].trim().toLowerCase(); }
+  // Fail open: unknown current city or no readable location → treat the car as here.
+  function garCarHere(info, here) { return !here || !info.city || info.city === here; }
+  function garClick(btn, sig, what) {
+    if (sig) { try { localStorage.setItem(LS_GAR_SIG, JSON.stringify({ sig, at: Date.now() })); } catch(_){} }
+    console.log(`${APP_TAG}[GARAGE] ${what}`);
+    btn.click();
+    // No navigation: the postback reloads the garage, which carries on the pass.
+    // If the page somehow survives, release the guard so the next tick can look again.
+    setTimeout(() => { st.acting = false; st.action = ''; GM_setValue('cbActStart',0); }, 500 + Math.floor(Math.random()*400));
+    return true;
+  }
+
   function doGarage() {
-    if (!st.garage || st.acting || st.inJail || paused) return;
+    if (!st.garage || st.acting || st.inJail || paused) return false;
     const now = Date.now();
-    if (now - st.lastGarage < cfg.garageInt*1000) return;
-    if (curPage() !== 'garage') { safeNav('/authenticated/playerproperty.aspx?p=g&'+Date.now()); return; }
+    let pass = garPass();
+    if (!pass && now - st.lastGarage < cfg.garageInt*1000) return false;
+    if (curPage() !== 'garage') { safeNav('/authenticated/playerproperty.aspx?p=g&'+Date.now()); return true; }
 
     const table = document.getElementById('ctl00_main_gvCars');
-    if (!table) { st.lastGarage = now; st.acting = false; st.action = ''; GM_setValue('cbActStart',0); saveSt(); return; }
+    if (!table) { garEndPass('no car table'); return false; }
+
+    const pager = garagePager(table);
+    if (!pass) {
+      // A pass starts. Stamp lastGarage now too, so a pass that keeps being
+      // interrupted cannot restart every tick once it times out.
+      pass = { start: now, want: pager.cur, seen: 0 };
+      st.lastGarage = now; saveSt();
+      garSavePass(pass);
+    }
+
+    // The postback after an action may come back on another page — return to ours.
+    if (pass.want > pager.cur) {
+      const back = pager.links.find(x => x.n === pass.want);
+      if (back) {
+        st.acting = true; st.action = 'garage'; GM_setValue('cbActStart', now);
+        return garClick(back.a, '', `Back to page ${pass.want} (postback landed on ${pager.cur})`);
+      }
+      console.warn(`${APP_TAG}[GARAGE] No link back to page ${pass.want} from page ${pager.cur} — carrying on from here`);
+    }
+    pass.want = pager.cur; pass.seen = Math.max(pass.seen || 0, pager.cur); garSavePass(pass);
 
     const rows = [...table.querySelectorAll('tr')].slice(1);
     const carRows = rows.filter(r => r.querySelector('input[type="checkbox"]'));
-    if (!carRows.length) { st.lastGarage = now; saveSt(); return; }
+
+    // Same-cars check: the cars we just acted on are still here.
+    const sig = carRows.map(r => readRow(r).txt).join('|');
+    if (carRows.length) {
+      let last = null; try { last = JSON.parse(localStorage.getItem(LS_GAR_SIG) || 'null'); } catch(_){}
+      const since = last ? now - (last.at || 0) : Infinity;
+      if (last && last.sig === sig && since < 30000) {
+        if (since < 6000) { setStatus('🚗 Garage — waiting for the page to update'); return true; }
+        localStorage.removeItem(LS_GAR_SIG);
+        console.warn(`${APP_TAG}[GARAGE] Same cars ${Math.round(since/1000)}s after acting on page ${pager.cur} — the postback did nothing, stopping this pass`);
+        garEndPass('postback did nothing'); return false;
+      }
+    }
 
     // Blocking error gate
     { const errEl = document.getElementById('ctl00_lblMsg');
       const errTxt = (errEl && errEl.classList.contains('TMNErrorFont')) ? (errEl.textContent||'').trim() : '';
       const isKnown = errTxt && (CRUSH_ERR_RE.test(errTxt) || CRUSH_FULL_RE.test(errTxt));
-      if (errTxt && !isKnown) { localStorage.removeItem(LS_CRUSH_NAME); st.lastGarage = now; saveSt(); return; }
+      if (errTxt && !isKnown) { localStorage.removeItem(LS_CRUSH_NAME); garEndPass(`game message: ${errTxt.slice(0,80)}`); return false; }
+    }
+
+    const here = garHereCity();
+    const infos = carRows.map(r => ({ row: r, info: readRow(r) }));
+    const local = infos.filter(x => garCarHere(x.info, here));
+    if (infos.length && local.length < infos.length) {
+      console.log(`${APP_TAG}[GARAGE] Page ${pager.cur}: ${infos.length - local.length} of ${infos.length} car(s) are in another city — left alone`);
     }
 
     st.acting = true; st.action = 'garage'; GM_setValue('cbActStart', now);
+    const untickAll = () => table.querySelectorAll('input[type="checkbox"]').forEach(cb => { cb.checked = false; });
+    const tickedCount = () => [...table.querySelectorAll('input[type="checkbox"]')].filter(c => c.checked).length;
 
     // Crusher logic
     if (st.crusher && st.crusherOwned !== false) {
@@ -9766,7 +9913,7 @@ try { (function () {
               if (isErr && st.crusherOwned !== true) {
                 const cnt = parseInt(localStorage.getItem(LS_CRUSH_LOOP)||'0',10)+1;
                 localStorage.setItem(LS_CRUSH_LOOP, String(cnt));
-                if (cnt >= CRUSH_LOOP_MAX) { disableCrusher(`${CRUSH_LOOP_MAX} fails`); localStorage.removeItem(LS_CRUSH_NAME); st.acting = false; st.action = ''; st.lastGarage = now; GM_setValue('cbActStart',0); saveSt(); return; }
+                if (cnt >= CRUSH_LOOP_MAX) { disableCrusher(`${CRUSH_LOOP_MAX} fails`); localStorage.removeItem(LS_CRUSH_NAME); garEndPass('crusher failing'); return false; }
               } else { localStorage.removeItem(LS_CRUSH_LOOP); if(st.crusherOwned!==true){st.crusherOwned=true;saveSt();} }
             } else { localStorage.removeItem(LS_CRUSH_LOOP); if(st.crusherOwned!==true){st.crusherOwned=true;saveSt();} }
             localStorage.removeItem(LS_CRUSH_NAME);
@@ -9778,35 +9925,27 @@ try { (function () {
         if (fullUntil > 0 && !crushPaused) localStorage.removeItem(LS_CRUSH_FULL);
 
         if (!crushPaused) {
-          let chosen = null, chosenName = '';
-          for (const row of carRows) {
-            const info = readRow(row);
-            if (!info.cb || !info.name || isManualCar(info.name) || !isCrushCar(info.name) || isOcCar(info.name)) continue;
-            if (!info.parsed || info.dmg <= 0 || isGifted(info.name)) continue;
-            chosen = row; chosenName = info.name; break;
-          }
-          if (chosen) {
-            table.querySelectorAll('input[type="checkbox"]').forEach(cb => { cb.checked = false; });
-            const cb = chosen.querySelector('input[type="checkbox"]');
-            if (cb) cb.checked = true;
-            const ticked = [...table.querySelectorAll('input[type="checkbox"]')].filter(c=>c.checked).length;
-            if (ticked !== 1) { localStorage.removeItem(LS_CRUSH_NAME); }
+          const pick = local.find(({ info }) =>
+            info.cb && info.name && !isManualCar(info.name) && isCrushCar(info.name) && !isOcCar(info.name)
+            && info.parsed && info.dmg > 0 && !isGifted(info.name));
+          if (pick) {
+            untickAll();
+            pick.info.cb.checked = true;
+            if (tickedCount() !== 1) { localStorage.removeItem(LS_CRUSH_NAME); }
             else {
-              try { localStorage.setItem(LS_CRUSH_NAME, chosenName); } catch(_){}
-              crushBtn.click();
-              setTimeout(() => { st.acting=false; st.action=''; st.lastGarage=Date.now(); st.refresh=true; GM_setValue('cbActStart',0); saveSt(); window.location.href='/authenticated/crimes.aspx?'+Date.now(); }, rndDelay(DLY.normal));
-              return;
+              try { localStorage.setItem(LS_CRUSH_NAME, pick.info.name); } catch(_){}
+              return garClick(crushBtn, sig, `Crushing ${pick.info.name} (page ${pager.cur})`);
             }
           }
         }
       }
     }
 
-    // Sell remaining
+    // Sell remaining (current city only)
+    untickAll();
     const noOwn = st.crusherOwned === false;
     let sellCt = 0;
-    carRows.forEach(row => {
-      const info = readRow(row);
+    local.forEach(({ info }) => {
       if (!info.cb) return;
       if (isOcCar(info.name) || isManualCar(info.name)) return;
       if (isCrushCar(info.name)) {
@@ -9822,24 +9961,36 @@ try { (function () {
        * with whatever the following crime or bust earned — and with the no-XP
        * limiter on, garage would eventually disable itself for "gaining no XP",
        * which was never a fault. */
-      if (sellBtn) { sellBtn.click(); setTimeout(() => { st.acting=false; st.action=''; st.lastGarage=Date.now(); st.refresh=true; GM_setValue('cbActStart',0); saveSt(); window.location.href='/authenticated/crimes.aspx?'+Date.now(); }, rndDelay(DLY.normal)); return; }
+      if (sellBtn) return garClick(sellBtn, sig, `Selling ${sellCt} car(s) (page ${pager.cur})`);
+      untickAll();
     }
 
-    // Repair VIP
-    for (const row of carRows) {
-      const info = readRow(row);
+    // Repair VIP (current city only)
+    for (const { info } of local) {
       if (info.cb && isOcCar(info.name) && info.dmg > 0) {
-        table.querySelectorAll('input[type="checkbox"]').forEach(cb => { cb.checked = false; });
+        untickAll();
         info.cb.checked = true;
-        const ticked = [...table.querySelectorAll('input[type="checkbox"]')].filter(c=>c.checked).length;
-        if (ticked !== 1) continue;
+        if (tickedCount() !== 1) continue;
         const repBtn = document.getElementById('ctl00_main_btnRepair');
-        if (repBtn) { repBtn.click(); setTimeout(() => { st.acting=false; st.action=''; st.refresh=true; GM_setValue('cbActStart',0); saveSt(); window.location.href='/authenticated/crimes.aspx?'+Date.now(); }, rndDelay(DLY.normal)); return; }
+        if (repBtn) return garClick(repBtn, sig, `Repairing ${info.name} (page ${pager.cur})`);
       }
     }
+    untickAll();
 
-    st.acting = false; st.action = ''; st.lastGarage = now; GM_setValue('cbActStart',0); saveSt();
+    // Nothing to do on this page — next page, up to the cap.
+    if (pager.cur < GARAGE_MAX_PAGES) {
+      const next = pager.links.find(x => x.n === pager.cur + 1)
+                || pager.links.filter(x => x.n > pager.cur).sort((a, b) => a.n - b.n)[0];
+      if (next) {
+        pass.want = next.n; garSavePass(pass);
+        return garClick(next.a, '', `Page ${pager.cur} done — moving to page ${next.n}`);
+      }
+    }
+    garEndPass(pager.cur >= GARAGE_MAX_PAGES && pager.links.some(x => x.n > pager.cur)
+      ? `stopped at page ${pager.cur} (cap ${GARAGE_MAX_PAGES})` : `all pages checked (last ${pager.cur})`);
+    return false;
   }
+
 
   /* === SCRAP → FMJ ===
    * store.aspx?p=s converts scrap into bullets: 5 scrap = 1000 FMJ, bought via a
@@ -10111,6 +10262,59 @@ try { (function () {
     return !!healed;
   }
 
+  /* === INSIDE THE HQ, THE GAME BLOCKS EVERY ACTION (2000.361, from 4.20.324) ===
+   * While you stay in the network HQ, every crime / GTA / booze / jail attempt
+   * is refused ("…staying in the Network's Headquarters"). The HQ page shows
+   * #ctl00_main_pnlCurInHQ and the REAL time left in #ctl00_main_lbltime.
+   *
+   * Jarvis already recorded its own entries in cbHqNextAt, but only doHoldHq
+   * read it. So after a shot retreat (2000.278) with Hold HQ switched OFF, the
+   * loop went straight back to firing actions the game refused, for the whole
+   * stay. hqStayGuard holds the loop instead.
+   *
+   * pnlCurInHQ is used as POSITIVE evidence only (sync the stay to the game's
+   * own countdown). Its absence is never read as "outside": the id is from the
+   * reference, unverified here, and 2000.305 showed the Enter control can be
+   * on the page while you are inside. */
+  const HQ_INSIDE_RE = /staying in the Network.?s Headquarters/i;
+  let _hqTimeRead = false;
+  function hqSyncStayFromPage() {
+    if (_hqTimeRead) return;
+    if (!/\/authenticated\/network\.aspx/i.test(location.pathname)) return;
+    if (!document.getElementById('ctl00_main_pnlCurInHQ')) return;
+    const t = (document.getElementById('ctl00_main_lbltime')?.textContent || '');
+    const h = parseInt((t.match(/(\d+)\s*hour/i) || [])[1] || '0', 10);
+    const m = parseInt((t.match(/(\d+)\s*min/i) || [])[1] || '0', 10);
+    const s = parseInt((t.match(/(\d+)\s*sec/i) || [])[1] || '0', 10);
+    const rem = h * 3600 + m * 60 + s;
+    _hqTimeRead = true;   // the label is static until the next load — read it once
+    if (rem > 0) {
+      localStorage.setItem(LS_HQ_NEXT, String(Date.now() + rem * 1000));
+      console.log(`${APP_TAG}[HQ] Inside the HQ — game says ${h ? h + 'h ' : ''}${m}m ${s}s left`);
+    }
+  }
+  function hqStayGuard() {
+    hqSyncStayFromPage();
+    const msg = document.getElementById('ctl00_lblMsg')?.textContent || '';
+    let until = hqNextAt();
+    if (HQ_INSIDE_RE.test(msg) && !(until > Date.now())) {
+      // The game says we're inside and we hold no stay: read the real one.
+      localStorage.setItem(LS_HQ_NEXT, String(Date.now() + 90000));
+      console.warn(`${APP_TAG}[HQ] Game says we're inside the HQ — opening it to read the time left`);
+      setStatus('🏠 Inside the HQ — reading the time left');
+      safeNav(HQ_PATH + '&_=' + Date.now());
+      return true;
+    }
+    if (until > Date.now()) {
+      const left = Math.ceil((until - Date.now()) / 1000);
+      setStatus(`🏠 Inside the HQ — actions blocked by the game, ${Math.floor(left / 60)}m ${left % 60}s left`);
+      try { updateHqUI(); } catch(_){}
+      return true;
+    }
+    if (until) { localStorage.removeItem(LS_HQ_NEXT); try { updateHqUI(); } catch(_){} }
+    return false;
+  }
+
   /* HOLD HQ TAKES THE WHOLE LOOP. It sits above the action chain and returns
    * true, so crimes, GTA, booze, jail, garage, scrap, OC/DTM creation, travel,
    * the DTM list, invites, mail and the background fetches are all suspended
@@ -10170,6 +10374,9 @@ try { (function () {
       tgOnce('hq_city', 900, `🏠 <b>Hold HQ</b>\n${st.player||'?'} | HQ is in ${esc(loc)}, you're in ${esc(getCurCity()||'?')}`);
       return true;
     }
+
+    // Inside? Take the game's own countdown over ours (2000.361).
+    hqSyncStayFromPage();
 
     /* ALREADY INSIDE? DO NOT PRESS ENTER AGAIN (2000.305).
      *
@@ -17088,6 +17295,9 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
      * are about not getting banned, which outranks not getting shot. */
     if (hqPanic) {   // same condition as the break bypass above — one source of truth
       try { if (await doHoldHq()) { schedLoop(5000); return; } } catch(e) { console.warn(APP_TAG, '[HQ]', e); }
+    } else {
+      // Hold HQ off but inside anyway (shot retreat, or entered by hand): wait it out.
+      try { if (hqStayGuard()) { schedLoop(10000); return; } } catch(e) { console.warn(APP_TAG, '[HQ] stay guard', e); }
     }
 
     if (handleOcPage()) { schedLoop(3000); return; }
@@ -17297,8 +17507,11 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
           st.pending = ''; saveSt();
         }
 
-        const garageOd = st.garage && (now - st.lastGarage >= cfg.garageInt*1000);
-        if (garageOd && pg === 'garage') doGarage();
+        // A garage pass in progress keeps the garage due (multi-page, 2000.361).
+        const garageOd = st.garage && (garagePassActive() || now - st.lastGarage >= cfg.garageInt*1000);
+        // true = it clicked a postback or is waiting on one — stop here so nothing
+        // below navigates away and cancels it.
+        if (garageOd && pg === 'garage' && doGarage()) { schedLoop(2500 + Math.floor(Math.random()*1500)); return; }
 
         /* These test the SAME persisted delay the actions themselves test — see
          * cooldownDelayMs. Testing the raw interval here is what made jail look
@@ -17307,7 +17520,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
         const gtaRdy   = st.gta   && cooldownElapsed('gta',   st.lastGta,   cfg.gtaInt)   && !dailyLimitReached('gta');
         const boozeRdy = st.booze && cooldownElapsed('booze', st.lastBooze, cfg.boozeInt) && !dailyLimitReached('booze');
         const jailRdy  = st.jail  && cooldownElapsed('jail',  st.lastJail,  cfg.jailInt);
-        const garageRdy= st.garage && (now - st.lastGarage >= cfg.garageInt*1000);
+        const garageRdy= st.garage && (garagePassActive() || now - st.lastGarage >= cfg.garageInt*1000);
 
         /* Scrap sits at the BOTTOM of the priority list deliberately. It has no
          * cooldown of its own and would otherwise starve the timed actions, which
