@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.359
+// @version      2000.360
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.359
+/*  Jarvis Bot 2000.360
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -240,7 +240,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.359';
+  const APP_VERSION = '2000.360';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -1301,8 +1301,9 @@ try { (function () {
         const nowMin = now.getHours() * 60 + now.getMinutes();
         const [sh, sm] = String(sleepTime).split(':').map(Number);
         const [wh, wm] = String(wakeTime).split(':').map(Number);
-        const sleepMin = (sh||23) * 60 + (sm||0);
-        const wakeMin = (wh||7) * 60 + (wm||0);
+        // Number.isFinite, not ||: hour 0 is falsy, so 00:30 read as 23:30 (2000.360).
+        const sleepMin = (Number.isFinite(sh) ? sh : 23) * 60 + (Number.isFinite(sm) ? sm : 0);
+        const wakeMin  = (Number.isFinite(wh) ? wh : 7)  * 60 + (Number.isFinite(wm) ? wm : 0);
         const dow = now.getDay();
 
         let inSleep = false;
@@ -2846,8 +2847,9 @@ try { (function () {
     const nowMin = now.getHours() * 60 + now.getMinutes();
     const [sh, sm] = String(breaks.sleepTime||'23:00').split(':').map(Number);
     const [wh, wm] = String(breaks.wakeTime||'07:00').split(':').map(Number);
-    const sleepMin = (sh||23) * 60 + (sm||0);
-    const wakeMin = (wh||7) * 60 + (wm||0);
+    // Number.isFinite, not ||: hour 0 is falsy, so 00:30 read as 23:30 (2000.360).
+    const sleepMin = (Number.isFinite(sh) ? sh : 23) * 60 + (Number.isFinite(sm) ? sm : 0);
+    const wakeMin  = (Number.isFinite(wh) ? wh : 7)  * 60 + (Number.isFinite(wm) ? wm : 0);
 
     // Check day-of-week for mode
     const dow = now.getDay(); // 0=Sun, 6=Sat
@@ -6427,6 +6429,7 @@ try { (function () {
            * transient failure into a 14-day blackout for that invite. */
           const tries = bumpInviteTries(inviteKind, mailId);
           console.log(`${APP_TAG}[INVITE] ${K} mail ${mailId} from ${sender} — accepting (try ${tries}/${INVITE_MAX_TRIES})`);
+          const prevSeen = localStorage.getItem(MAIL_KEY);
           const ok = inviteKind === 'dtm'
             ? await handleDtmInvite(mailId, href)
             : await handleOcInvite(mailId, href);
@@ -6434,6 +6437,13 @@ try { (function () {
           if (ok || tries >= INVITE_MAX_TRIES) {
             markHandledInvite(inviteKind, mailId);
             if (!ok) console.warn(`${APP_TAG}[INVITE] ${K} ${mailId} failed ${tries}× — giving up on it`);
+          } else {
+            /* Retry really happens (2000.360). Both handlers write this mail id as
+             * the last-seen one before trying, and the "is the last-seen id" gate
+             * above then skipped it on every later poll — so tries 2 and 3 never
+             * ran. Put the previous value back so the next poll can retry. */
+            if (prevSeen === null) localStorage.removeItem(MAIL_KEY); else localStorage.setItem(MAIL_KEY, prevSeen);
+            console.log(`${APP_TAG}[INVITE] ${K} ${mailId} failed (try ${tries}/${INVITE_MAX_TRIES}) — will retry on the next mail poll`);
           }
           continue;
         }
@@ -6977,7 +6987,23 @@ try { (function () {
     if (fb) { setTimeout(() => { fb.click(); localStorage.removeItem('cbPendOcHandle'); st.acting = false; }, 2000); return true; }
 
     const bt = (document.body.textContent||'').toLowerCase();
-    if (/you cannot do an organized crime|you have to wait/.test(bt)) { localStorage.removeItem('cbPendOcHandle'); localStorage.removeItem('cbPendOcHandleTs'); localStorage.setItem(LS_LAST_OC_ACC, String(Date.now())); st.acting = false; return true; }
+    if (/you cannot do an organized crime|you have to wait/.test(bt)) {
+      localStorage.removeItem('cbPendOcHandle'); localStorage.removeItem('cbPendOcHandleTs');
+      /* Block invites for the REAL wait (2000.360), not a flat 2h. The accept
+       * cooldown gate tests (now − cbLastOcAcc) < 2h, so back-date the stamp to
+       * leave exactly the stated wait. Unreadable wait → the old flat 2h. */
+      const lbl = document.querySelector('#ctl00_lblMsg');
+      const w = (lbl && parseWaitSeconds(lbl.textContent)) || parseWaitSeconds(document.body.textContent || '');
+      if (w && w.total < 7200) {
+        localStorage.setItem(LS_LAST_OC_ACC, String(Date.now() - 7200000 + w.total * 1000));
+        storeOc({ ready:false, h:w.h, m:w.m, s:w.s, total:w.total, at:Date.now() });
+        console.log(`${APP_TAG}[OC] On cooldown — invites blocked for ${w.h}h ${w.m}m ${w.s}s`);
+      } else {
+        localStorage.setItem(LS_LAST_OC_ACC, String(Date.now()));
+        if (w) storeOc({ ready:false, h:w.h, m:w.m, s:w.s, total:w.total, at:Date.now() });
+      }
+      st.acting = false; return true;
+    }
     if (/invalid request|invalid invite|expired|no longer/i.test(bt)) { localStorage.removeItem('cbPendOcHandle'); localStorage.removeItem('cbPendOcHandleTs'); localStorage.removeItem(LS_PEND_OC); localStorage.removeItem(LS_LAST_OC_MAIL); st.acting = false; tgMsg('invalid', `❌ <b>OC Invalid</b>\n${st.player||'?'}`); return true; }
     return true;
   }
@@ -9388,9 +9414,13 @@ try { (function () {
      * reference waits `30 + random(10, 30)` seconds before trying again instead
      * of going straight back in. Same numbers here. The result is stale by the
      * time the rest is over, so the next attempt loads a fresh jail page. */
+    /* 2000.360: the reference itself now rests 1–2.5s after a failed bust
+     * (4.20.324, `1 + Math.random() * 1.5`), not 40–60s — at a 3s jail interval
+     * the long rest threw away about a minute of busts per failure. Floored at
+     * your own jail interval. */
     if (curPage() === 'jail' && !_jailFailSeen && JAIL_FAIL_RE.test(jailResultText())) {
       _jailFailSeen = true;
-      const rest = Math.round((30 + 10 + Math.random() * 20) * 1000);
+      const rest = Math.max(Math.round((Number(cfg.jailInt) || 3) * 1000), Math.round((1 + Math.random() * 1.5) * 1000));
       st.lastJail = now; GM_setValue('cbDly_jail', rest); saveSt();
       GM_setValue('cbJailFailAt', now);
       console.log(`${APP_TAG}[JAIL] Bust failed — resting ${Math.round(rest / 1000)}s before the next one`);
@@ -10071,8 +10101,14 @@ try { (function () {
     }
     console.log(`${APP_TAG}[HQ] Topping up ${hp}% → ${target}% before going back in`);
     setStatus(`🏠 Hold HQ — healing ${hp}% → ${target}% before re-entering`);
-    await bgHeal(target);
-    return true;
+    /* Only wait if the heal actually bought something (2000.360). getCredits()
+     * reads 0 both for "no status bar" and for "0 credits", so healAffordable()
+     * lets a broke player through; bgHeal then stops at once — and this used to
+     * return true regardless, so Hold HQ never reached the Enter press. The
+     * status bar is frozen until the next page load, so every tick repeated it. */
+    const healed = await bgHeal(target);
+    if (!healed) console.warn(`${APP_TAG}[HQ] Heal bought nothing (no credits?) — going in at ${hp}%`);
+    return !!healed;
   }
 
   /* HOLD HQ TAKES THE WHOLE LOOP. It sits above the action chain and returns
@@ -10668,7 +10704,9 @@ try { (function () {
           let willRepeat = false;
           if (mode === 'continuous') willRepeat = true;
           else if (mode === 'once') willRepeat = false;
-          else { const left = (st.ocLeft||0)-1; if(left>0){st.ocLeft=left;willRepeat=true;}else willRepeat=false; }
+          // ocLeft = runs still to come (2000.360); "+1 (2 total)" used to stop after one.
+          else if ((st.ocLeft||0) > 0) { st.ocLeft -= 1; willRepeat = true; }
+          else willRepeat = false;
           tgMsg('ocCommit', `✅ <b>OC Committed</b>\n${st.player||'?'}`);
           resetCreateOC();
           if (!willRepeat) { st.createOC = false; st.ocSched = ''; st.ocLeft = 0; }
@@ -16157,7 +16195,26 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
   function parseDtmAds(doc) {
     const out = [], seen = new Set();
     const me = normName(st.player);
-    // Narrow to a DTM grid when one is identifiable, otherwise sweep the page.
+    /* The DTM grid is #ctl00_main_gvRevDTM (2000.360, from 4.20.324): columns
+     * Player · Rank · Current location. None of the ids tried before it exist,
+     * so every profile link on the page was swept, OC adverts included. With
+     * the real grid the location column is read exactly, and the caller then
+     * REQUIRES the same city. */
+    const rev = doc.querySelector('#ctl00_main_gvRevDTM');
+    if (rev) {
+      for (const row of rev.querySelectorAll('tr')) {
+        const a = row.querySelector('a[href*="profile.aspx"]');
+        if (!a) continue;
+        const nm = (a.textContent || '').trim().replace(/\s+/g, ' ');
+        const k = normName(nm);
+        if (!nm || !k || k === me || seen.has(k)) continue;
+        seen.add(k);
+        const loc = (row.cells && row.cells[2] ? row.cells[2].textContent : '').trim();
+        out.push({ name: nm, key: k, row: (row.textContent || '').replace(/\s+/g, ' ').trim(), loc, grid: true });
+      }
+      return out;
+    }
+    console.warn(APP_TAG, '[DTM] #ctl00_main_gvRevDTM not on the ads page — sweeping all profile links');
     const scope = doc.querySelector('#ctl00_main_gvDTM, #ctl00_main_gvDTMAds, #ctl00_main_gvAdsDTM, #ctl00_main_gvAds') || doc;
     for (const a of scope.querySelectorAll('a[href*="profile.aspx"]')) {
       const nm = (a.textContent || '').trim().replace(/\s+/g, ' ');
@@ -16223,10 +16280,18 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     }
 
     // Same city if the row says so — a DTM partner in another city is no use.
+    // From the real grid the location column is exact, so same city is REQUIRED
+    // (2000.360, as the reference). From the fallback sweep it is only preferred.
     const city = getCurCity();
     if (city) {
-      const same = pool.filter(c => c.row.toLowerCase().includes(city.toLowerCase()));
-      if (same.length) pool = same;
+      const lc = city.toLowerCase();
+      if (pool.some(c => c.grid)) {
+        pool = pool.filter(c => (c.loc || '').toLowerCase().includes(lc));
+        if (!pool.length) { console.log(APP_TAG, `[DTM] Nobody eligible on the DTM list is in ${city} — waiting`); return null; }
+      } else {
+        const same = pool.filter(c => c.row.toLowerCase().includes(lc));
+        if (same.length) pool = same;
+      }
     }
 
     const pick = pool[Math.floor(Math.random() * pool.length)];
@@ -16547,9 +16612,11 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     // cleanly rather than looping forever between pages.
     const started = parseInt(localStorage.getItem('cbCreateDtmStartedAt')||'0',10);
     if (started === 0) { localStorage.setItem('cbCreateDtmStartedAt', String(Date.now())); }
-    else if (Date.now() - started > 600000) {
-      console.warn('[JB][CreateDTM] Aborting — stuck >10min');
-      tgMsg('dtmCreate', `⚠️ <b>DTM Create Aborted</b>\n${st.player||'?'} | Stuck >10min, check manually`);
+    // 20 min once polling (2000.360): the buy now waits for the partner to read Ready.
+    else if (Date.now() - started > (dtmSt === 'polling' ? 1200000 : 600000)) {
+      const lim = dtmSt === 'polling' ? 20 : 10;
+      console.warn(`[JB][CreateDTM] Aborting — stuck >${lim}min`);
+      tgMsg('dtmCreate', `⚠️ <b>DTM Create Aborted</b>\n${st.player||'?'} | Stuck >${lim}min, check manually`);
       resetCreateDTM();
       localStorage.removeItem('cbCreateDtmStartedAt');
       st.acting = false; st.action = ''; GM_setValue('cbActStart',0);
@@ -16585,31 +16652,44 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
          * a no-op when the partner is Ready or still inside their grace window. */
         try { updateDtmKickUI(); if (await dtmMaybeKick()) return true; } catch(e) { console.warn(APP_TAG, '[DTM] kick check err', e); }
 
-        // Check for complete button
-        const compBtn = document.getElementById('ctl00_main_btnCompleteDTM') ||
+        /* === LEADER: WAIT FOR READY → BUY → COMPLETE (2000.360) ===
+         * Reported by Rage's review of 2000.359, checked against 4.20.324. This
+         * branch bought drugs the moment the form appeared and then called
+         * resetCreateDTM() — so the Complete mission button was never pressed and
+         * the DTM sat unfinished. The reference's order, now ours:
+         *   1. Commit button enabled → press it (that is the finish).
+         *   2. Not bought yet and the partner reads Ready → buy, and STAY in
+         *      polling so the next page (the buy's postback) can commit.
+         *   3. Otherwise wait. Holding the buy until the partner is Ready means a
+         *      partner who never shows can be dropped or kicked with nothing lost.
+         * The commit button's id is #ctl00_main_btnCommitDTM (the reference's);
+         * the old id ctl00_main_btnCompleteDTM is kept only as a fallback. */
+        const compBtn = document.getElementById('ctl00_main_btnCommitDTM') ||
+          document.getElementById('ctl00_main_btnCompleteDTM') ||
           [...document.querySelectorAll('input[type="submit"]')].find(b => /complete/i.test(b.value||''));
         if (compBtn && !compBtn.disabled) {
           await wait(rndDelay(DLY.normal));
           snapshotXP('dtm');
+          storeDtm({ ready: false, total: 7200, h: 2, m: 0, s: 0, at: Date.now() });
+          localStorage.removeItem('cbDtmBuyTries');
           formSubmit(compBtn);
-          tgMsg('dtmBuy', `✅ <b>DTM Committed</b>\n${st.player||'?'}`);
+          tgMsg('dtmBuy', `✅ <b>DTM Completed</b>\n${st.player||'?'} | 2h cooldown`);
           resetCreateDTM();
-          // Handle repeat logic
+          /* Repeat (2000.360): "+1 (2 total)" sets dtmLeft = 1. The old
+           * `left = dtmLeft - 1; if (left > 0)` stopped after the FIRST run, one
+           * fewer than the label. dtmLeft is the number of runs still to come. */
           const mode = st.dtmRepeat || 'once';
           let willRepeat = mode === 'continuous';
-          if (mode.startsWith('repeat_')) {
-            const left = (st.dtmLeft || 0) - 1;
-            if (left > 0) { st.dtmLeft = left; willRepeat = true; }
-          }
+          if (mode.startsWith('repeat_') && (st.dtmLeft || 0) > 0) { st.dtmLeft -= 1; willRepeat = true; }
           if (!willRepeat) { st.createDTM = false; st.dtmSched = ''; st.dtmLeft = 0; }
           saveSt();
           return true;
         }
 
-        // Check for buy drugs
+        // Buy drugs — only once the partner reads Ready, and only if not bought yet.
         const pageTxt = document.body.textContent || '';
         let maxAmt = 0;
-        const maxMatch = pageTxt.match(/maximum amount.*?(\d+)/i);
+        const maxMatch = pageTxt.match(/maximum amount you can carry is (\d+)/i) || pageTxt.match(/maximum amount.*?(\d+)/i);
         if (maxMatch) maxAmt = parseInt(maxMatch[1], 10);
 
         const drugIn = document.getElementById('ctl00_main_tbDrugLAmount') ||
@@ -16617,19 +16697,42 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
           document.querySelector('input[id*="tbDrug"],input[id*="txtDrug"]');
         const buyBtn = document.getElementById('ctl00_main_btnBuyLDrugs') ||
           document.getElementById('ctl00_main_btnBuyDrugs') ||
-          [...document.querySelectorAll('input[type="submit"]')].find(b => /buy/i.test(b.value||''));
+          [...document.querySelectorAll('input[type="submit"]')].find(b => /buy\s*drugs/i.test(b.value||''));
+        const cmdSt   = (document.querySelector('#ctl00_main_lbldCommanderStatus')?.textContent || '').trim();
+        const bought  = !!cmdSt && !/pending/i.test(cmdSt);
+        const seat    = dtmSeatEls();
+        const pStatus = (seat.statusEl?.textContent || '').trim();
+        const pName   = (seat.nameEl?.textContent || '').trim();
+        const pReady  = /\bready\b/i.test(pStatus) && !/not\s*ready/i.test(pStatus);
 
-        if (maxAmt > 0 && drugIn && buyBtn && !buyBtn.disabled) {
-          drugIn.value = String(maxAmt);
-          await wait(rndDelay(DLY.quick));
-          snapshotXP('dtm');
-          buyBtn.click();
-          tgMsg('dtmBuy', `🚚 <b>DTM Bought ${maxAmt}</b>\n${st.player||'?'}`);
-          storeDtm({ ready: false, total: 7200, h: 2, m: 0, s: 0, at: Date.now() });
-          resetCreateDTM();
-          if (st.dtmRepeat === 'once') { st.createDTM = false; st.dtmSched = ''; }
-          saveSt();
-          return true;
+        if (!bought && drugIn && buyBtn && !buyBtn.disabled) {
+          if (!pReady) {
+            setStatus(`🚚 DTM — holding the drug buy until ${pName || 'the partner'} is Ready${pStatus ? ' (' + pStatus + ')' : ''}`);
+          } else {
+            const tries = (parseInt(localStorage.getItem('cbDtmBuyTries') || '0', 10) || 0) + 1;
+            if (tries > 5) {
+              console.warn(`${APP_TAG}[CreateDTM] Drug buy failed 5× — giving up this DTM`);
+              tgMsg('dtmCreate', `⚠️ <b>DTM</b>\n${st.player||'?'} | drug buy failed 5×, check manually`);
+              localStorage.removeItem('cbDtmBuyTries');
+              resetCreateDTM();
+              st.acting = false; st.action = ''; GM_setValue('cbActStart', 0);
+              return false;
+            }
+            localStorage.setItem('cbDtmBuyTries', String(tries));
+            const msg = document.querySelector('#ctl00_lblMsg')?.textContent || '';
+            // The previous try's banner is still on this page: buy 1 instead of re-sending the same amount.
+            let qty = maxAmt > 0 ? maxAmt : 30;
+            if (/don'?t have enough money|invalid request/i.test(msg)) qty = 1;
+            drugIn.value = String(qty);
+            try { drugIn.dispatchEvent(new Event('input', {bubbles:true})); drugIn.dispatchEvent(new Event('change', {bubbles:true})); } catch(_){}
+            await wait(rndDelay(DLY.quick));
+            snapshotXP('dtm');
+            console.log(`${APP_TAG}[CreateDTM] ${pName || 'Partner'} is Ready — buying ${qty} (try ${tries}/5)`);
+            tgMsg('dtmBuy', `🚚 <b>DTM Bought ${qty}</b>\n${st.player||'?'} | completing next`);
+            localStorage.setItem(LS_CREATE_DTM_NEXT, String(Date.now() + 3000));
+            buyBtn.click();
+            return true;   // still polling: the buy's postback page should offer Complete mission
+          }
         }
 
         // Not ready — check back in 60s
@@ -16658,8 +16761,15 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
           localStorage.setItem(LS_CREATE_DTM_NEXT, String(Date.now() + 5000));
           return true; // hold position, don't fall through to crime navigation
         }
+        /* Drug choice (2000.360): the leader never picked one, so the DTM ran the
+         * first option, Ecstasy. Heroin is value 4 — the most expensive, per the
+         * reference and a saved DTM page. Set WITHOUT a change event (a change
+         * can trigger a postback); formSubmit posts the select's value. */
+        const drugSel = document.getElementById('ctl00_main_lstChooseDrug');
+        if (drugSel && [...drugSel.options].some(o => o.value === '4')) drugSel.value = '4';
+        else if (drugSel) console.warn(`${APP_TAG}[CreateDTM] No Heroin (value 4) in the drug list — options: ${[...drugSel.options].map(o => o.value + '=' + o.text.trim()).join(', ')}`);
         await wait(rndDelay(DLY.normal));
-        console.log('[JB][CreateDTM] Clicking Start DTM:', startBtn.id||startBtn.value);
+        console.log('[JB][CreateDTM] Clicking Start DTM:', startBtn.id||startBtn.value, '| drug:', drugSel ? drugSel.value : '(no list)');
         tgMsg('dtmCreate', `🚚 <b>DTM 1/3</b>\n${st.player||'?'} | Started DTM`);
         localStorage.setItem(LS_CREATE_DTM_STATE, 'setup');
         localStorage.setItem(LS_CREATE_DTM_STEP, '1');
