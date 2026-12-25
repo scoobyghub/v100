@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.361
+// @version      2000.362
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.361
+/*  Jarvis Bot 2000.362
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -131,7 +131,10 @@ var __jbBoot = { ok: false, err: null, show: null };
             localStorage.setItem(lastReloadKey, String(Date.now()));
             console.warn(`[JB][LOADWATCHDOG] Page hung mid-load (>${LOAD_TIMEOUT_MS/1000}s) — reloading (attempt ${reloads + 1}/${MAX_RELOADS})`);
             try { window.stop(); } catch (e) {}
-            location.reload();
+            // 2000.362 (from 4.20.324): never re-send an accept / act= link. A plain
+            // location.reload() repeats whatever produced this page - an OC/DTM accept,
+            // a network join, a postback. Re-open the bare page as a GET instead.
+            location.replace(/[?&](act|accept)=/i.test(location.search) ? location.pathname : location.href.split('#')[0]);
         };
 
         // Clear the counter once the page finishes loading normally
@@ -219,8 +222,28 @@ try { (function () {
           return x.origin === location.origin ? x.pathname + x.search : x.hostname; }
     catch (_) { return '(url)'; }
   };
+  /* GAME HTTP ERRORS → NTFY (2000.362, as 4.20.324's tmnHttpAlert). Any non-2xx
+   * answer from tmn2010.net. The same status+path at most once per 15 min, and
+   * at most one alert a minute overall (cbHttpAlertSeen). Deferred with
+   * setTimeout: `ntfy` is declared further down this IIFE. Switch:
+   * Settings → Alerts → NTFY → "Also on game server errors". */
+  function jbHttpAlert(status, u) {
+    try {
+      const x = new URL(String((u && u.url) || u), location.href);
+      if (!/(^|\.)tmn2010\.net$/i.test(x.hostname)) return;
+      const key = status + ' ' + x.hostname + x.pathname, now = Date.now();
+      let seen = {}; try { seen = JSON.parse(localStorage.getItem('cbHttpAlertSeen') || '{}') || {}; } catch (_) {}
+      if (seen[key] && now - seen[key] < 15 * 60000) return;
+      if (seen._last && now - seen._last < 60000) return;
+      for (const k in seen) if (now - seen[k] > 86400000) delete seen[k];
+      seen[key] = now; seen._last = now;
+      localStorage.setItem('cbHttpAlertSeen', JSON.stringify(seen));
+      const label = x.pathname.replace(/^\/authenticated\//i, '') + (x.search ? x.search.replace(/([?&](?:id|ocid|act)=)[^&]*/gi, '$1…') : '');
+      setTimeout(() => { try { let who = '?'; try { who = st.player || '?'; } catch (_) {} if (ntfy.httpErr) sendNtfy(`⚠️ TMN HTTP ${status} — ${who}`, `HTTP ${status} from ${label}`, 3, ['warning']); } catch (_) {} }, 0);
+    } catch (_) {}
+  }
   const fetch = (...a) => __jbNativeFetch(...a).then(
-    r => { if (r && !r.ok && r.status) jbErrNote('H', ['HTTP ' + r.status + ' from', _jbUrlLabel(a[0])]); return r; },
+    r => { if (r && !r.ok && r.status) { jbErrNote('H', ['HTTP ' + r.status + ' from', _jbUrlLabel(a[0])]); jbHttpAlert(r.status, a[0]); } return r; },
     e => { if (!_jbUnloading && !(e && e.name === 'AbortError')) jbErrNote('H', ['Request failed:', _jbUrlLabel(a[0]), e]); throw e; });
   try {
     window.addEventListener('error', ev => {
@@ -237,10 +260,34 @@ try { (function () {
     });
   } catch (_) {}
 
+  /* A PAGE THAT CAME BACK AS A SERVER ERROR (2000.362, as 4.20.324). The real
+   * status of this document, from Navigation Timing (Chrome 109+, Firefox 120+).
+   * Three 5xx page loads in a row → one high-priority NTFY, then at most one per
+   * 30 min while it lasts. A healthy page clears the streak. Nothing else
+   * changes — the loop's own navigation is what retries. */
+  try {
+    if (window.top === window.self) {
+      const nav = (performance.getEntriesByType && performance.getEntriesByType('navigation')[0]) || null;
+      const code = nav && typeof nav.responseStatus === 'number' ? nav.responseStatus : 0;
+      if (code >= 500 && code <= 599) {
+        const n = (parseInt(localStorage.getItem('cb5xxStreak') || '0', 10) || 0) + 1;
+        localStorage.setItem('cb5xxStreak', String(n));
+        jbErrNote('H', ['Page came back as HTTP ' + code + ':', location.pathname]);
+        const last = parseInt(localStorage.getItem('cb5xxNoteAt') || '0', 10) || 0;
+        if (n >= 3 && Date.now() - last > 30 * 60000) {
+          localStorage.setItem('cb5xxNoteAt', String(Date.now()));
+          setTimeout(() => { try { let who = '?'; try { who = st.player || '?'; } catch (_) {} if (ntfy.httpErr) sendNtfy(`🛑 TMN HTTP ${code} — ${who}`, `The game answered ${code} on ${location.pathname} — ${n} failed page loads in a row.`, 4, ['warning']); } catch (_) {} }, 0);
+        }
+      } else if (code > 0) {
+        localStorage.removeItem('cb5xxStreak'); localStorage.removeItem('cb5xxNoteAt');
+      }
+    }
+  } catch (_) {}
+
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.361';
+  const APP_VERSION = '2000.362';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -1422,6 +1469,10 @@ try { (function () {
     boozeSell:   GM_getValue('cbBoozeSell', 1),
     healthInt:   GM_getValue('cbHealthInt', 30),
     garageInt:   GM_getValue('cbGarageInt', 300),
+    // 2000.362 (as 4.20.324): pages per normal garage pass, and selling held to
+    // the 23:45–00:30 game-time window (crush and VIP repair still run any time).
+    garageMaxPages: GM_getValue('cbGarageMaxPages', 4),
+    garageSellNight: GM_getValue('cbGarageSellNight', true),
     minHealth:   GM_getValue('cbMinHealth', 90),
     targetHealth:GM_getValue('cbTargetHealth', 100),
     // No-XP streak limiter: if an action yields no XP this many attempts in a row,
@@ -1447,9 +1498,18 @@ try { (function () {
     // Scrap → FMJ conversion at store.aspx?p=s (5 scrap = 1000 FMJ).
     scrapOn:      GM_getValue('cbScrapOn', false),
     scrapProt:    GM_getValue('cbScrapProt', true),    // grab Armoured Vehicle protection first
+    scrapChey:    GM_getValue('cbScrapChey', true),    // 2000.362: one CheyTac LRRS (2 scrap), once
+    // 2000.362 (from 4.20.324): accept a network invite (names, else Safe list);
+    // take over the airport in your city (Boss and above). Both off by default.
+    netJoinOn:    GM_getValue('cbNetJoinOn', false),
+    netJoinFrom:  GM_getValue('cbNetJoinFrom', ''),
+    airportOn:    GM_getValue('cbAirportOn', false),
     scrapFloor:   GM_getValue('cbScrapFloor', 5),      // stop converting below this much scrap
     // Background heal: top health up via same-origin POSTs instead of navigating.
     bgHealOn:     GM_getValue('cbBgHealOn', true),
+    // Health lockout (2000.362, from 4.20.324): hold actions while hurt, up to N min.
+    healthLockOn: GM_getValue('cbHealthLockOn', true),
+    healthLockMin: GM_getValue('cbHealthLockMin', 10),
     // Smart action picking: crime by success %, booze by rank carry limit.
     smartPick:    GM_getValue('cbSmartPick', false),
     // DTM partner kick: drop a partner who never accepts / sits offline.
@@ -1684,7 +1744,8 @@ try { (function () {
     server:    GM_getValue('cbNtServer', 'https://ntfy.sh'),
     topic:     GM_getValue('cbNtTopic', ''),
     token:     GM_getValue('cbNtToken', ''),
-    modOnline: GM_getValue('cbNtModOnline', false)
+    modOnline: GM_getValue('cbNtModOnline', false),
+    httpErr:   GM_getValue('cbNtHttpErr', true)     // 2000.362 — game server errors
   };
   function saveNtfy() {
     GM_setValue('cbNtEnabled', ntfy.enabled);
@@ -1692,6 +1753,7 @@ try { (function () {
     GM_setValue('cbNtTopic', ntfy.topic);
     GM_setValue('cbNtToken', ntfy.token);
     GM_setValue('cbNtModOnline', ntfy.modOnline);
+    GM_setValue('cbNtHttpErr', ntfy.httpErr);
   }
   /* ONLY A REAL ntfy ACCESS TOKEN IS EVER SENT (2000.352).
    * 351's token box was type="password", and Chrome ignores autocomplete="off"
@@ -1838,7 +1900,9 @@ try { (function () {
     { key:'holdHq',      label:'Hold HQ (panic)',       def:true  },
     { key:'shot',        label:'Shot at / attacked',    def:true  },
     { key:'mission',     label:'Missions',              def:true  },
-    { key:'ocGear',      label:'OC gear bought/missing', def:true  }
+    { key:'ocGear',      label:'OC gear bought/missing', def:true  },
+    { key:'netJoin',     label:'Network joined',        def:true  },
+    { key:'airport',     label:'Airport take-over',     def:true  }
   ];
 
   const tgMsgOn = {};
@@ -4934,6 +4998,7 @@ try { (function () {
       if (respIsLogin(r.url)) { noteSessionLost('travel timer'); return; }
       const html = await r.text();
       const doc = new DOMParser().parseFromString(html, 'text/html');
+      aptNoteFetched(doc);   // airport take-over link? (2000.362)
 
       // BEST: read ctl00_lblMsg span directly
       const msgEl = doc.querySelector('#ctl00_lblMsg');
@@ -5924,7 +5989,7 @@ try { (function () {
           const fin = r.finalUrl||url;
           if (respIsLogin(fin) && !quiet) noteSessionLost('mail check');
           if (r.status >= 200 && r.status < 300) res({html:r.responseText, finalUrl:fin, status:r.status});
-          else rej(new Error(`HTTP ${r.status} for ${fin}`));
+          else { try { if (r.status) jbHttpAlert(r.status, fin); } catch(_){} rej(new Error(`HTTP ${r.status} for ${fin}`)); }
         },
         onerror: e => rej(e),
         ontimeout: () => rej(new Error(`Timeout ${url}`))
@@ -6133,6 +6198,144 @@ try { (function () {
   let _mailBusy = false;
 
   // opts.staffOnly (2000.355): staff / script-test mail ONLY — see staffMailWhileHeld.
+  /* === NETWORK AUTO-JOIN (2000.362, from 4.20.324) ===
+   * Accepts a "<name> has invited you to join his/her Network" system mail —
+   * only while the header reads Network: None, only from someone in your names
+   * box (Settings → Assets → Network), or with that box empty, your SG Safe
+   * list. The mail must carry the game's "This is a system message" line and a
+   * network.aspx?act=accept&id=N link. Up to 3 tries, 10 min apart, for 24h.
+   * A System mail with "network" in its subject is not a staff alert (it would
+   * otherwise be a 5× alert: id 1 is in STAFF_ALERT_IDS). The subject wording is
+   * a guess — the body is what is checked. */
+  const NET_INVITE_SUBJ_RE = /\bnetwork\b/i;
+  const NET_INVITE_BODY_RE = /(\S{1,30}) has invited you to join (?:his|her) Network/i;
+  const LS_NETJOIN = 'cbNetJoinPending';   // {mid, inviter, url, at, tries, nextAt}
+  const LS_NETJOIN_SEEN = 'cbNetJoinSeen'; // mail ids already looked at
+  function netHeaderName() {
+    const el = document.getElementById('ctl00_userInfo_lblnetwork');
+    return el ? (el.textContent || '').trim() : null;   // null = unknown
+  }
+  function netInNetwork() { const n = netHeaderName(); return n === null ? true : !/^none$/i.test(n); }
+  function netJoinAllowed(name) {
+    const n = String(name || '').trim().toLowerCase();
+    if (!n) return false;
+    const typed = String(cfg.netJoinFrom || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
+    if (typed.length) return typed.includes(n);
+    return (sgSafe || []).some(x => String(x).trim().toLowerCase() === n);
+  }
+  function netAcceptLink(doc) {
+    return [...doc.querySelectorAll('#ctl00_main_pnlMailRead a[href*="network.aspx"]')].find(a => {
+      const q = new URLSearchParams((a.getAttribute('href') || '').split('?')[1] || '');
+      return q.get('act') === 'accept' && /^\d+$/.test(q.get('id') || '');
+    }) || null;
+  }
+  function netSeen(mid) { try { return JSON.parse(localStorage.getItem(LS_NETJOIN_SEEN) || '[]').includes(String(mid)); } catch(_) { return false; } }
+  function netMarkSeen(mid) {
+    try { const a = JSON.parse(localStorage.getItem(LS_NETJOIN_SEEN) || '[]'); a.push(String(mid)); localStorage.setItem(LS_NETJOIN_SEEN, JSON.stringify(a.slice(-60))); } catch(_) {}
+  }
+  async function netJoinScanRow(mailId, href, sender, subject, rowTxt) {
+    if (!(String(sender).toLowerCase() === 'system' || NET_INVITE_SUBJ_RE.test(subject))) return;
+    if (netSeen(mailId) || netInNetwork()) return;
+    if (isOlderThan(parseTmnDate(rowTxt), 24 * 3600000)) { netMarkSeen(mailId); return; }
+    netMarkSeen(mailId);   // looked at once, whatever it turns out to be
+    const r = await gmGet(toAuthUrl(href));
+    if (!/\/authenticated\/mailbox\.aspx/i.test(r.finalUrl)) return;
+    const doc = new DOMParser().parseFromString(r.html, 'text/html');
+    const link = netAcceptLink(doc);
+    const panel = doc.getElementById('ctl00_main_pnlMailRead');
+    const m = ((panel && panel.textContent) || '').replace(/\s+/g, ' ').match(NET_INVITE_BODY_RE);
+    if (!link || !m) return;
+    const sys = doc.getElementById('ctl00_lblMsg')?.textContent || '';
+    if (!/This is a system message/i.test(sys) && !/You are in jail/i.test(sys)) { console.warn(`${APP_TAG}[NETJOIN] Mail ${mailId}: invite wording but no "system message" line — ignored`); return; }
+    if (!netJoinAllowed(m[1])) { console.log(`${APP_TAG}[NETJOIN] Invite from ${m[1]} ignored — not in your names${String(cfg.netJoinFrom||'').trim() ? '' : ' / Safe list'}`); return; }
+    localStorage.setItem(LS_NETJOIN, JSON.stringify({ mid: String(mailId), inviter: m[1], url: link.getAttribute('href'), at: Date.now(), tries: 0, nextAt: 0 }));
+    console.log(`${APP_TAG}[NETJOIN] Network invite from ${m[1]} saved (mail ${mailId})`);
+  }
+  // mainLoop step. true = it navigated.
+  function netJoinStep() {
+    if (!cfg.netJoinOn) return false;
+    let p = null; try { p = JSON.parse(localStorage.getItem(LS_NETJOIN) || 'null'); } catch(_) {}
+    if (!p) return false;
+    const save = () => localStorage.setItem(LS_NETJOIN, JSON.stringify(p));
+    if (netHeaderName() === null) return false;
+    if (p.tries && !p.reported && /\/network\.aspx/i.test(location.pathname)) {
+      p.reported = true; save();
+      console.log(`${APP_TAG}[NETJOIN] Game said: "${(document.getElementById('ctl00_lblMsg')?.textContent || '').trim()}"`);
+    }
+    if (netInNetwork()) {
+      if (p.tries) {
+        const net = netHeaderName();
+        console.log(`${APP_TAG}[NETJOIN] Joined ${net} (invited by ${p.inviter})`);
+        tgMsg('netJoin', `🤝 <b>Joined a network</b>\n${esc(st.player||'?')} | ${esc(net)} — invited by ${esc(p.inviter)}`);
+      }
+      localStorage.removeItem(LS_NETJOIN); return false;
+    }
+    if (p.tries >= 3 || Date.now() - p.at > 24 * 3600000) {
+      console.warn(`${APP_TAG}[NETJOIN] Giving up on the invite from ${p.inviter} (${p.tries} tries)`);
+      localStorage.removeItem(LS_NETJOIN); return false;
+    }
+    if (Date.now() < (p.nextAt || 0) || !netJoinAllowed(p.inviter)) return false;
+    p.tries++; p.reported = false; p.nextAt = Date.now() + 10 * 60000; save();
+    console.log(`${APP_TAG}[NETJOIN] Accepting the network invite from ${p.inviter} (try ${p.tries}/3)`);
+    st.acting = true; st.action = 'netjoin'; GM_setValue('cbActStart', Date.now()); saveSt();
+    window.location.href = toAuthUrl(p.url).replace(/^https?:\/\/[^/]+/, '');
+    return true;
+  }
+
+  /* === AIRPORT TAKE-OVER (2000.362, from 4.20.324) ===
+   * Boss and above. When the travel page in your current city shows the
+   * take-over link (#ctl00_main_linktakeover, or a "Take over" control), click
+   * it — at most once per city per hour, so a refusal ("protected", rank) can't
+   * loop. The background travel fetch spots the link; the loop then opens
+   * travel.aspx and clicks. Off by default. */
+  const LS_APT_LOG = 'cbAptGrabLog', LS_APT_WANT = 'cbAptWant';
+  function aptRankOk() {
+    const i = RANKS.findIndex(r => r[0].toLowerCase() === String(rankState.name || '').trim().toLowerCase());
+    const boss = RANKS.findIndex(r => r[0].toLowerCase() === 'boss');
+    return i >= 0 && boss >= 0 && i >= boss;
+  }
+  function aptLink(doc) {
+    const l = doc.getElementById('ctl00_main_linktakeover') ||
+      [...doc.querySelectorAll('a,input[type="submit"],button')].find(b => /take\s*over/i.test((b.textContent || b.value || '').trim()));
+    return (l && !l.disabled) ? l : null;
+  }
+  function aptCityKey() { return (getCurCity() || '').split(' - ')[0].trim().toLowerCase(); }
+  function aptTriedRecently(city) {
+    let log = {}; try { log = JSON.parse(localStorage.getItem(LS_APT_LOG) || '{}') || {}; } catch(_) {}
+    return !!(log[city] && Date.now() - log[city] < 3600000);
+  }
+  function aptNoteFetched(doc) {   // from fetchTravel
+    try {
+      if (!cfg.airportOn || !aptRankOk()) return;
+      const city = aptCityKey();
+      if (city && aptLink(doc) && !aptTriedRecently(city)) localStorage.setItem(LS_APT_WANT, city);
+    } catch(_) {}
+  }
+  function airportStep() {   // true = it navigated or clicked
+    if (!cfg.airportOn || !aptRankOk()) return false;
+    const city = aptCityKey();
+    if (!city || aptTriedRecently(city)) { localStorage.removeItem(LS_APT_WANT); return false; }
+    const onTravel = /\/authenticated\/travel\.aspx/i.test(location.pathname);
+    if (onTravel) {
+      const l = aptLink(document);
+      localStorage.removeItem(LS_APT_WANT);
+      if (!l) return false;
+      let log = {}; try { log = JSON.parse(localStorage.getItem(LS_APT_LOG) || '{}') || {}; } catch(_) {}
+      log[city] = Date.now(); localStorage.setItem(LS_APT_LOG, JSON.stringify(log));
+      console.log(`${APP_TAG}[AIRPORT] Taking over the ${city} airport`);
+      tgMsg('airport', `✈️ <b>Airport take-over</b>\n${esc(st.player||'?')} | clicked take-over in ${esc(city)}`);
+      st.acting = true; st.action = 'airport'; GM_setValue('cbActStart', Date.now());
+      l.click();
+      setTimeout(() => { st.acting = false; st.action = ''; GM_setValue('cbActStart', 0); }, 800);
+      return true;
+    }
+    if (localStorage.getItem(LS_APT_WANT) === city) {
+      safeNav(TRAVEL_PATH + '?_=' + Date.now());
+      return true;
+    }
+    return false;
+  }
+
   async function checkMail(opts = {}) {
     const staffOnly = !!(opts && opts.staffOnly);
     if (isHalted()) return;
@@ -6222,8 +6425,13 @@ try { (function () {
          * writing to you (2000.359). Only the kinds recognised here; anything else
          * from System, and everything from ids 2–8, still always alerts. */
         const autoNotice = sender.toLowerCase() === 'system' &&
-          [OC_DONE_RE, DTM_DONE_RE, WITNESS_RE, SHOT_RE, OC_INVITE_RE, DTM_INVITE_RE, /rank\s*-?\s*up|kicked\s+from/i].some(re => re.test(subject));
+          [OC_DONE_RE, DTM_DONE_RE, WITNESS_RE, SHOT_RE, OC_INVITE_RE, DTM_INVITE_RE, /rank\s*-?\s*up|kicked\s+from/i, NET_INVITE_SUBJ_RE].some(re => re.test(subject));
         if (autoNotice) isFromStaff = false;
+
+        // A network invite we may accept (2000.362) — recorded, then falls through.
+        if (!staffOnly && !isTest && cfg.netJoinOn) {
+          try { await netJoinScanRow(mailId, href, sender, subject, rowTxt); } catch(e) { console.warn(APP_TAG, '[NETJOIN] scan', e); }
+        }
 
         /* OC/DTM completion notification — the signal that a payout has landed.
          * Recorded, then deliberately FALLS THROUGH: it's a real game message and
@@ -8871,10 +9079,44 @@ try { (function () {
       }
     }
     const buyOpts = [];
-    for (let i=2; i<=6; i++) { const inp = document.getElementById(`ctl00_main_gvBooze_ctl0${i}_tbAmtBuy`); const btn = document.getElementById(`ctl00_main_gvBooze_ctl0${i}_btnBuy`); if (inp && btn && !btn.disabled) buyOpts.push({inp,btn}); }
-    if (buyOpts.length > 0) {
-      const c = buyOpts[Math.floor(Math.random()*buyOpts.length)];
-      const qty = boozeBuyQty();
+    for (let i=2; i<=6; i++) {
+      const inp = document.getElementById(`ctl00_main_gvBooze_ctl0${i}_tbAmtBuy`); const btn = document.getElementById(`ctl00_main_gvBooze_ctl0${i}_btnBuy`);
+      if (inp && btn && !btn.disabled) {
+        // gvBooze columns: [0] type, [1] price "$751", [2] holding (4.20.324)
+        const pc = inp.closest('tr') && inp.closest('tr').cells[1];
+        const price = pc ? parseInt((pc.textContent || '').replace(/[^0-9]/g, ''), 10) : NaN;
+        buyOpts.push({inp, btn, price});
+      }
+    }
+    /* CASH CHECK BEFORE BUYING (2000.362, from 4.20.324). price × quantity
+     * against the cash in the status bar. Options the full amount fits → pick
+     * one of those; none → the cheapest, buying as many as the cash covers;
+     * not even one → no click, wait a cycle. Unreadable cash or prices → as
+     * before (the game's "not enough money" message still drives cbBoozeBroke). */
+    let qty = boozeBuyQty(), pool = buyOpts;
+    const cashEl = document.getElementById('ctl00_userInfo_lblcash');
+    const cash = cashEl ? parseInt((cashEl.textContent || '').replace(/[^0-9]/g, ''), 10) : NaN;
+    if (buyOpts.length && Number.isFinite(cash)) {
+      const priced = buyOpts.filter(o => Number.isFinite(o.price) && o.price > 0);
+      if (priced.length) {
+        const full = priced.filter(o => o.price * qty <= cash);
+        if (full.length) pool = full;
+        else {
+          const cheap = priced.slice().sort((a, b) => a.price - b.price)[0];
+          const can = Math.floor(cash / cheap.price);
+          if (can < 1) {
+            console.log(`${APP_TAG}[BOOZE] Cash $${cash.toLocaleString()} won't cover one ($${cheap.price.toLocaleString()}) — not buying this cycle`);
+            st.lastBooze = now; markActed('booze', cfg.boozeInt); donePending('booze'); saveSt();
+            st.acting = false; st.action = ''; GM_setValue('cbActStart',0);
+            return;
+          }
+          console.log(`${APP_TAG}[BOOZE] Cash $${cash.toLocaleString()} too low for ${qty} — buying ${can}`);
+          qty = can; pool = [cheap];
+        }
+      }
+    }
+    if (pool.length > 0) {
+      const c = pool[Math.floor(Math.random()*pool.length)];
       c.inp.value = qty;
       try { c.inp.dispatchEvent(new Event('input',{bubbles:true})); c.inp.dispatchEvent(new Event('change',{bubbles:true})); } catch(_){}
       /* QUIET, like jail (2000.334). A buy earns nothing, but snapshotXP() made it
@@ -9559,6 +9801,7 @@ try { (function () {
         if (!k) { console.warn(APP_TAG, '[HEAL] ViewState unreadable — aborting'); break; }
 
         const hp = _healHpOf(k.doc);
+        if (hp !== null) _healLastRead = { hp, at: Date.now() };   // for the health lockout
         if (startHp === null) startHp = hp;
         if (hp !== null && hp >= want) break;
 
@@ -9596,6 +9839,45 @@ try { (function () {
       }
     }
     return healed > 0;
+  }
+
+  /* === HEALTH LOCKOUT (2000.362, from 4.20.324) ===
+   * While health is below the heal target (and Health is on), crime / GTA /
+   * booze / jail busting / garage / scrap all wait — exposing yourself hurt is
+   * how you get finished off. Healing carries on meanwhile (maybeHealNow, or
+   * the navigating path). The hold lifts at the target, or after
+   * cfg.healthLockMin minutes (default 10) so a lack of credits can't stop play
+   * for good; it re-arms the next time health is full and then drops again.
+   *
+   * The status bar is server-rendered, so after a background heal it still
+   * shows the OLD health until the next page load. bgHeal records what its own
+   * fetches read (_healLastRead), and that wins on this page. A page with no
+   * status bar reads as 100 and does not hold. */
+  let _healLastRead = null;
+  function healthLockHold() {
+    if (!st.health || !cfg.healthLockOn) return false;
+    const want = Math.min(100, cfg.targetHealth || 100);
+    let hp = getHp();
+    if (_healLastRead) hp = _healLastRead.hp;
+    const now = Date.now();
+    if (!(hp > 0) || hp >= want) {
+      if (GM_getValue('cbHealthLockSince', 0)) { GM_setValue('cbHealthLockSince', 0); console.log(`${APP_TAG}[HEALTH] ${hp}% — lockout over, actions resume`); }
+      return false;
+    }
+    let since = parseInt(GM_getValue('cbHealthLockSince', 0) || 0, 10);
+    if (!since) { since = now; GM_setValue('cbHealthLockSince', since); console.log(`${APP_TAG}[HEALTH] ${hp}% < ${want}% — holding actions until healed (max ${cfg.healthLockMin}m)`); }
+    const capMs = Math.max(1, parseInt(cfg.healthLockMin, 10) || 10) * 60000;
+    if (now - since > capMs) {
+      if (parseInt(GM_getValue('cbHealthLockResumed', 0) || 0, 10) !== since) {
+        GM_setValue('cbHealthLockResumed', since);
+        console.warn(`${APP_TAG}[HEALTH] Still ${hp}% after ${Math.round(capMs/60000)}m — resuming actions anyway`);
+      }
+      return false;
+    }
+    try { maybeHealNow(); } catch(_) {}
+    const left = Math.ceil((capMs - (now - since)) / 1000);
+    setStatus(`🩹 Health ${hp}% — actions held until healed (≤${Math.floor(left/60)}m ${left%60}s)`);
+    return true;
   }
 
   /* Called early in mainLoop so health cannot be starved by a pause, a break or
@@ -9780,16 +10062,38 @@ try { (function () {
    * being re-sent in a loop. */
   const LS_GAR_PASS = 'cbGaragePass';      // {start, want, seen}
   const LS_GAR_SIG  = 'cbGarageActSig';    // {sig, at} — cars on the page when we last acted
-  const GARAGE_MAX_PAGES = 4;
   const GARAGE_PASS_MS = 3 * 60 * 1000;
+  /* NIGHTLY FULL PASS + SELL WINDOW (2000.362, as 4.20.324).
+   * Once per game night, inside 23:45–00:30 Amsterdam time, one pass walks EVERY
+   * page (no cap) — the normal passes stop at cfg.garageMaxPages. With
+   * cfg.garageSellNight on, cars are only SOLD inside that window; crushing and
+   * VIP repair run at any time. The night key is game time +15 min, so 23:50 and
+   * 00:20 count as the same night. */
+  const LS_GAR_NIGHT = 'cbGarageFullNight';
+  const GARAGE_FULL_PASS_MS = 10 * 60 * 1000;
+  function gameMinuteOfDay() {
+    try {
+      const parts = new Intl.DateTimeFormat('en-GB', { timeZone:'Europe/Amsterdam', hour:'2-digit', minute:'2-digit', hourCycle:'h23' }).formatToParts(getServerTime());
+      const h = parseInt(parts.find(p => p.type === 'hour').value, 10), m = parseInt(parts.find(p => p.type === 'minute').value, 10);
+      return (Number.isFinite(h) && Number.isFinite(m)) ? h * 60 + m : null;
+    } catch(_) { return null; }
+  }
+  function garNightWindow() { const m = gameMinuteOfDay(); return m !== null && (m >= 23*60+45 || m < 30); }
+  function garNightKey() {
+    try { return new Intl.DateTimeFormat('en-CA', { timeZone:'Europe/Amsterdam', year:'numeric', month:'2-digit', day:'2-digit' }).format(new Date(getServerTime().getTime() + 15*60000)); }
+    catch(_) { return ''; }
+  }
+  function garNightOwed() { const k = garNightKey(); return !!k && garNightWindow() && localStorage.getItem(LS_GAR_NIGHT) !== k; }
+  function garSellOk() { return !cfg.garageSellNight || garNightWindow(); }
   function garPass() {
     try {
       const p = JSON.parse(localStorage.getItem(LS_GAR_PASS) || 'null');
-      if (p && p.start && Date.now() - p.start < GARAGE_PASS_MS) return p;
+      if (p && p.start && Date.now() - p.start < (p.full ? GARAGE_FULL_PASS_MS : GARAGE_PASS_MS)) return p;
     } catch(_){}
     return null;
   }
   function garagePassActive() { return !!(st.garage && garPass()); }
+  function garageDue() { return !!st.garage && (!!garPass() || garNightOwed() || Date.now() - st.lastGarage >= cfg.garageInt*1000); }
   function garSavePass(p) { try { localStorage.setItem(LS_GAR_PASS, JSON.stringify(p)); } catch(_){} }
   function garEndPass(why) {
     if (localStorage.getItem(LS_GAR_PASS)) console.log(`${APP_TAG}[GARAGE] Pass finished — ${why}`);
@@ -9825,7 +10129,8 @@ try { (function () {
     if (!st.garage || st.acting || st.inJail || paused) return false;
     const now = Date.now();
     let pass = garPass();
-    if (!pass && now - st.lastGarage < cfg.garageInt*1000) return false;
+    const nightOwed = !pass && garNightOwed();
+    if (!pass && !nightOwed && now - st.lastGarage < cfg.garageInt*1000) return false;
     if (curPage() !== 'garage') { safeNav('/authenticated/playerproperty.aspx?p=g&'+Date.now()); return true; }
 
     const table = document.getElementById('ctl00_main_gvCars');
@@ -9836,6 +10141,11 @@ try { (function () {
       // A pass starts. Stamp lastGarage now too, so a pass that keeps being
       // interrupted cannot restart every tick once it times out.
       pass = { start: now, want: pager.cur, seen: 0 };
+      if (nightOwed) {
+        pass.full = true;
+        try { localStorage.setItem(LS_GAR_NIGHT, garNightKey()); } catch(_){}
+        console.log(`${APP_TAG}[GARAGE] Nightly full pass — every page, selling allowed`);
+      }
       st.lastGarage = now; saveSt();
       garSavePass(pass);
     }
@@ -9941,11 +10251,16 @@ try { (function () {
       }
     }
 
-    // Sell remaining (current city only)
+    // Sell remaining (current city only) — inside the night window when that is on.
     untickAll();
     const noOwn = st.crusherOwned === false;
     let sellCt = 0;
-    local.forEach(({ info }) => {
+    const sellOk = garSellOk();
+    if (!sellOk && !pass.sellHeldLogged) {
+      pass.sellHeldLogged = true; garSavePass(pass);
+      console.log(`${APP_TAG}[GARAGE] Not selling — selling is held to 23:45–00:30 game time (Settings → Assets → Garage)`);
+    }
+    if (sellOk) local.forEach(({ info }) => {
       if (!info.cb) return;
       if (isOcCar(info.name) || isManualCar(info.name)) return;
       if (isCrushCar(info.name)) {
@@ -9977,8 +10292,9 @@ try { (function () {
     }
     untickAll();
 
-    // Nothing to do on this page — next page, up to the cap.
-    if (pager.cur < GARAGE_MAX_PAGES) {
+    // Nothing to do on this page — next page, up to the cap (none on the nightly pass).
+    const cap = pass.full ? 999 : Math.max(1, parseInt(cfg.garageMaxPages, 10) || 4);
+    if (pager.cur < cap) {
       const next = pager.links.find(x => x.n === pager.cur + 1)
                 || pager.links.filter(x => x.n > pager.cur).sort((a, b) => a.n - b.n)[0];
       if (next) {
@@ -9986,8 +10302,8 @@ try { (function () {
         return garClick(next.a, '', `Page ${pager.cur} done — moving to page ${next.n}`);
       }
     }
-    garEndPass(pager.cur >= GARAGE_MAX_PAGES && pager.links.some(x => x.n > pager.cur)
-      ? `stopped at page ${pager.cur} (cap ${GARAGE_MAX_PAGES})` : `all pages checked (last ${pager.cur})`);
+    garEndPass(pager.cur >= cap && pager.links.some(x => x.n > pager.cur)
+      ? `stopped at page ${pager.cur} (cap ${cap})` : `all pages checked (last ${pager.cur})`);
     return false;
   }
 
@@ -10055,6 +10371,23 @@ try { (function () {
     }
     return false;
   }
+  /* CHEYTAC LRRS, ONCE (2000.362, from 4.20.324). Bought from the scrap store
+   * (#ctl00_main_lbBuyCheySniper, 2 scrap) after the Armoured Vehicle and before
+   * any FMJ. Recorded per player. Already owned is also learned from the OC
+   * weapon list (#ctl00_main_weaponslist), so a fresh install does not buy a
+   * second one. A store page with no CheyTac link records "not offered" so
+   * the switch stops causing store visits. */
+  const CHEY_COST = 2;
+  function cheyKey() { return 'cbCheyDone_' + String(st.player || '').trim().toLowerCase(); }
+  function cheyDone() { return !String(st.player || '').trim() || !!GM_getValue(cheyKey(), ''); }
+  function markCheyDone(why) { if (String(st.player || '').trim()) { GM_setValue(cheyKey(), why || 'bought'); console.log(APP_TAG, `[SCRAP] CheyTac: ${why || 'bought'} — not buying again`); } }
+  function cheyLearnFromOc() {
+    try {
+      if (cheyDone()) return;
+      const dd = document.getElementById('ctl00_main_weaponslist');
+      if (dd && [...dd.options].some(o => /CheyTac|LRRS/i.test(o.textContent || ''))) markCheyDone('already owned (seen in the OC weapon list)');
+    } catch(_) {}
+  }
   function markArmVehDone() { if (String(st.player || '').trim()) GM_setValue(armVehKey(), true); }
 
   function scrapDue() {
@@ -10064,7 +10397,8 @@ try { (function () {
      * two are presented as independent switches, so either must be able to get
      * us there. Once the protection is owned it stops being a reason to go. */
     const wantProt = cfg.scrapProt && !armVehDone();
-    if ((!cfg.scrapOn && !wantProt) || st.inJail || st.acting || paused) return false;
+    const wantChey = cfg.scrapChey && !cheyDone();
+    if ((!cfg.scrapOn && !wantProt && !wantChey) || st.inJail || st.acting || paused) return false;
     const due = scrapNextDue();
     return !due || Date.now() >= due;
   }
@@ -10138,6 +10472,26 @@ try { (function () {
       await humanWait([2200, 2600]);   // stay clear of the ~2s page limiter
       scrapPostBack('ctl00$main$lbBuyArmVehProtection');
       return true;
+    }
+
+    // CheyTac LRRS once — after the vehicle, before any FMJ (2000.362).
+    if (cfg.scrapChey && !cheyDone()) {
+      const cheyLink = document.getElementById('ctl00_main_lbBuyCheySniper');
+      if (!cheyLink) {
+        if (fmjLink) markCheyDone('not offered on the scrap store');
+      } else if (scrap < CHEY_COST) {
+        console.log(APP_TAG, `[SCRAP] CheyTac needs ${CHEY_COST} scrap, balance is ${scrap} — waiting`);
+        done(SCRAP_IDLE_MS, `♻️ Need ${CHEY_COST} scrap for the CheyTac`);
+        return false;
+      } else {
+        console.log(APP_TAG, `[SCRAP] Buying the CheyTac LRRS (${CHEY_COST} scrap, balance ${scrap})`);
+        tgMsg('crusher', `🎯 <b>CheyTac LRRS</b>\n${st.player||'?'} | bought (${CHEY_COST} scrap)`);
+        markCheyDone('bought');
+        setScrapNext(8000);
+        await humanWait([2200, 2600]);
+        scrapPostBack('ctl00$main$lbBuyCheySniper');
+        return true;
+      }
     }
 
     /* We only came here for the protection and it is dealt with — do not start
@@ -10519,6 +10873,12 @@ try { (function () {
       const h = await shotGet(SHOT_CREDITS);
       const k = h && _healKeys(h);
       if (!k) { console.warn(APP_TAG, '[SHOT] credits page unreadable - skipping the ' + what); continue; }
+      // 2000.362 (from 4.20.324): a jail reset is only worth buying when the
+      // credits page says we are actually in jail - otherwise it is wasted credits.
+      if (what === 'jail reset' && !/You are in jail/i.test(k.doc.getElementById('ctl00_lblMsg')?.textContent || '')) {
+        console.log(APP_TAG + '[SHOT] not in jail - skipping the jail reset');
+        continue;
+      }
       const p = shotParams(k); p.append(btn, 'Buy');
       await shotPost(SHOT_CREDITS, p);
       console.log(APP_TAG + '[SHOT] bought the ' + what);
@@ -11516,6 +11876,11 @@ try { (function () {
               <input class="jb-input jb-input-sm" type="number" id="jb-target-hp" value="${cfg.targetHealth}" min="10" max="100">
             </div>
             <label class="jb-switch jb-mb" title="Heal via background POSTs to the credits page instead of navigating there. Works from any page, doesn't interrupt an action, and tops up in one go."><input type="checkbox" id="jb-bgheal" ${cfg.bgHealOn?'checked':''}> 💊 Background heal (no navigation)</label>
+            <div class="jb-row">
+              <label class="jb-switch" style="flex:1" title="While health is below Target %, crime, GTA, booze, jail busting, garage and scrap wait. Healing carries on. Lifts once healed, or after the minutes set here."><input type="checkbox" id="jb-heallock" ${cfg.healthLockOn?'checked':''}> 🩹 Hold actions while hurt</label>
+              <label class="jb-label">max min:</label>
+              <input class="jb-input jb-input-sm" type="number" id="jb-heallock-min" value="${cfg.healthLockMin}" min="1" max="60">
+            </div>
             <div class="jb-row jb-mb">
               <button class="jb-btn jb-btn-outline" id="jb-heal-now" style="padding:2px 8px;font-size:10px">Heal now</button>
               <span class="jb-sub" id="jb-heal-status">Buys repeatedly until Target %, or credits run out.</span>
@@ -11533,6 +11898,12 @@ try { (function () {
               <label class="jb-label">Interval (min):</label>
               <input class="jb-input jb-input-sm" type="number" id="jb-garage-int" value="${Math.round(cfg.garageInt/60)}" min="1" max="120">
             </div>
+            <div class="jb-row">
+              <label class="jb-label">Pages per pass:</label>
+              <input class="jb-input jb-input-sm" type="number" id="jb-garage-pages" value="${cfg.garageMaxPages}" min="1" max="20">
+            </div>
+            <label class="jb-switch jb-mb" title="Only SELL cars between 23:45 and 00:30 game time, before the hot city changes. Crushing and VIP repair still run at any time."><input type="checkbox" id="jb-garage-sellnight" ${cfg.garageSellNight?'checked':''}> 🌙 Sell only 23:45–00:30 (game time)</label>
+            <div class="jb-sub jb-mb">Once a night, inside 23:45–00:30, one pass checks every page regardless of the limit above.</div>
             <div class="jb-mb jb-sub">Crusher: <span id="jb-crush-st">${st.crusherOwned===false?'Not owned':st.crusherOwned===true?'Owned':'Unknown'}</span>
               <button class="jb-btn jb-btn-outline" id="jb-crush-reset" style="margin-left:6px;padding:2px 6px;font-size:10px;">Reset</button>
             </div>
@@ -11563,12 +11934,20 @@ try { (function () {
             <div class="jb-sect-title">Scrap → FMJ</div>
             <label class="jb-switch jb-mb" title="Converts scrap into bullets at store.aspx?p=s — 5 scrap per 1000 FMJ. One purchase per page load to stay under the game's ~2s rate limit."><input type="checkbox" id="jb-scrap-on" ${cfg.scrapOn?'checked':''}> ♻️ Convert scrap to FMJ</label>
             <label class="jb-switch jb-mb" title="Armoured Vehicle protection costs 5 scrap. The link only appears while you don't own it, so it is bought once, before any bullets. This works on its own — the scrap-to-FMJ switch above does NOT have to be on."><input type="checkbox" id="jb-scrap-prot" ${cfg.scrapProt?'checked':''}> 🛡️ Buy Armoured Vehicle protection first</label>
+            <label class="jb-switch jb-mb" title="One CheyTac LRRS sniper from the scrap store (2 scrap), after the vehicle and before any FMJ. Once per player — also skipped if the OC weapon list already shows one. Works without the scrap-to-FMJ switch."><input type="checkbox" id="jb-scrap-chey" ${cfg.scrapChey?'checked':''}> 🎯 Buy one CheyTac LRRS (2 scrap)</label>
             <div class="jb-row jb-mb">
               <label class="jb-label" style="white-space:nowrap">Keep at least:</label>
               <input class="jb-input jb-input-sm" type="number" id="jb-scrap-floor" value="${cfg.scrapFloor}" min="5" max="10000" step="5">
               <span class="jb-sub">scrap in reserve</span>
             </div>
             <div class="jb-sub jb-mb" style="color:var(--jb-text-ter);font-size:9px">Below the reserve it stops and re-checks in 6 hours. <b>The reserve does not block the Armoured Vehicle</b> — that is a one-off 5-scrap purchase and is made before the reserve is considered. Converted so far: <span id="jb-scrap-runs">${GM_getValue('cbScrapRuns',0)}</span>k FMJ.</div>
+            <hr class="jb-sep">
+            <div class="jb-sect-title">Network &amp; airport</div>
+            <label class="jb-switch jb-mb" title="Accept a network invite (system mail) while you are in no network — only from the names below, or with the box empty, from your SG Safe list. Up to 3 tries."><input type="checkbox" id="jb-netjoin" ${cfg.netJoinOn?'checked':''}> 🤝 Auto-join a network</label>
+            <div class="jb-mb">
+              <input class="jb-input" id="jb-netjoin-from" value="${esc(cfg.netJoinFrom)}" placeholder="name1, name2 (empty = SG Safe list)">
+            </div>
+            <label class="jb-switch jb-mb" title="Boss and above. When the travel page in your current city offers the airport take-over, click it — at most once per city per hour."><input type="checkbox" id="jb-airport" ${cfg.airportOn?'checked':''}> ✈️ Take over the airport (Boss+)</label>
             </div>
             <div class="jb-pane" data-pane="alerts">
             <div class="jb-sect-title">Telegram</div>
@@ -11649,6 +12028,7 @@ try { (function () {
               <div class="jb-sub" id="jb-nt-tok-state" style="font-size:9px"></div>
             </div>
             <label class="jb-switch jb-mb"><input type="checkbox" id="jb-nt-mod" ${ntfy.modOnline?'checked':''}> 👮 Also when staff come online</label>
+            <label class="jb-switch jb-mb" title="Any error answer (4xx/5xx) from tmn2010.net: the same error at most once per 15 min, at most one a minute overall. Three failed page loads in a row send a high-priority push."><input type="checkbox" id="jb-nt-http" ${ntfy.httpErr?'checked':''}> 🛑 Also on game server errors</label>
             <button class="jb-btn" id="jb-nt-test">Test NTFY</button>
             <div class="jb-sub jb-mb" style="color:var(--jb-text-ter);font-size:9px;margin-top:6px">Only <b>ban-risk</b> alerts go here: script tests, staff mail (any mail from ids 1–8), the on-screen staff check and anti-bot messages. One <b>urgent</b> push when it arrives, then a reminder every ~3 min until it is cleared. Nothing else, so the phone only rings when something needs answering.<br>Install the ntfy app, tap <b>+</b> and subscribe to the same topic. <b>Anyone who knows a topic name can read it</b> — use Generate. Each device has its own setting: one topic for all your players is fine (each push names the player), or give each its own.<br>Sends while Jarvis is stopped, like Telegram.</div>
             <hr class="jb-sep">
@@ -12861,6 +13241,11 @@ try { (function () {
         setStatus('📅 Daily history cleared');
       }); }
 
+    // --- Health lockout (2000.362) ---
+    { const hl = _shadow.querySelector('#jb-heallock');
+      if (hl) hl.addEventListener('change', e => { cfg.healthLockOn = e.target.checked; GM_setValue('cbHealthLockOn', cfg.healthLockOn); if (!cfg.healthLockOn) GM_setValue('cbHealthLockSince', 0); });
+      const hm = _shadow.querySelector('#jb-heallock-min');
+      if (hm) hm.addEventListener('change', e => { const n = Math.max(1, Math.min(60, parseInt(e.target.value, 10) || 10)); e.target.value = n; cfg.healthLockMin = n; GM_setValue('cbHealthLockMin', n); }); }
     // --- Background heal ---
     { const bh = _shadow.querySelector('#jb-bgheal');
       if (bh) bh.addEventListener('change', e => {
@@ -12887,6 +13272,14 @@ try { (function () {
         GM_setValue('cbScrapNextAt', 0);   // act on the next tick rather than waiting out a stale backoff
         setStatus(cfg.scrapOn ? '♻️ Scrap → FMJ on' : '♻️ Scrap → FMJ off');
       }); }
+    { const nj = _shadow.querySelector('#jb-netjoin');
+      if (nj) nj.addEventListener('change', e => { cfg.netJoinOn = e.target.checked; GM_setValue('cbNetJoinOn', cfg.netJoinOn); });
+      const nf = _shadow.querySelector('#jb-netjoin-from');
+      if (nf) nf.addEventListener('change', e => { cfg.netJoinFrom = e.target.value.trim(); GM_setValue('cbNetJoinFrom', cfg.netJoinFrom); });
+      const ap = _shadow.querySelector('#jb-airport');
+      if (ap) ap.addEventListener('change', e => { cfg.airportOn = e.target.checked; GM_setValue('cbAirportOn', cfg.airportOn); }); }
+    { const sc = _shadow.querySelector('#jb-scrap-chey');
+      if (sc) sc.addEventListener('change', e => { cfg.scrapChey = e.target.checked; GM_setValue('cbScrapChey', cfg.scrapChey); }); }
     { const sp = _shadow.querySelector('#jb-scrap-prot');
       if (sp) sp.addEventListener('change', e => { cfg.scrapProt = e.target.checked; GM_setValue('cbScrapProt', cfg.scrapProt); }); }
     { const sf = _shadow.querySelector('#jb-scrap-floor');
@@ -12977,6 +13370,8 @@ try { (function () {
     });
     _shadow.querySelector('#jb-min-hp').addEventListener('change', e => { cfg.minHealth = Math.max(1,Math.min(99,parseInt(e.target.value,10)||90)); e.target.value = cfg.minHealth; GM_setValue('cbMinHealth',cfg.minHealth); });
     _shadow.querySelector('#jb-target-hp').addEventListener('change', e => { cfg.targetHealth = Math.max(10,Math.min(100,parseInt(e.target.value,10)||100)); e.target.value = cfg.targetHealth; GM_setValue('cbTargetHealth',cfg.targetHealth); });
+    _shadow.querySelector('#jb-garage-pages').addEventListener('change', e => { const n = Math.max(1,Math.min(20,parseInt(e.target.value,10)||4)); e.target.value = n; cfg.garageMaxPages = n; GM_setValue('cbGarageMaxPages', n); });
+    _shadow.querySelector('#jb-garage-sellnight').addEventListener('change', e => { cfg.garageSellNight = e.target.checked; GM_setValue('cbGarageSellNight', cfg.garageSellNight); });
     _shadow.querySelector('#jb-garage-int').addEventListener('change', e => { const m = Math.max(1,Math.min(120,parseInt(e.target.value,10)||5)); e.target.value = m; cfg.garageInt = m*60; GM_setValue('cbGarageInt',cfg.garageInt); });
 
     _shadow.querySelector('#jb-crush-reset').addEventListener('click', () => {
@@ -13119,7 +13514,9 @@ try { (function () {
     { const tk = _shadow.querySelector('#jb-nt-token');
       if (tk) tk.addEventListener('input', e => { ntfy.token = e.target.value.trim(); saveNtfy(); renderNtTokState(); }); }
     { const md = _shadow.querySelector('#jb-nt-mod');
-      if (md) md.addEventListener('change', e => { ntfy.modOnline = e.target.checked; saveNtfy(); }); }
+      if (md) md.addEventListener('change', e => { ntfy.modOnline = e.target.checked; saveNtfy(); });
+      const he = _shadow.querySelector('#jb-nt-http');
+      if (he) he.addEventListener('change', e => { ntfy.httpErr = e.target.checked; saveNtfy(); }); }
     { const t = _shadow.querySelector('#jb-nt-test');
       if (t) t.addEventListener('click', testNtfy); }
     renderNtState();
@@ -17278,6 +17675,14 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
       if (localStorage.getItem('cbScriptCheck') === '1') { localStorage.removeItem('cbScriptCheck'); _scActive = false; }
     }
 
+    // You opened the kill page: stay put (2000.362). Above jail / HQ / every flow,
+    // because each of those can navigate the tab away.
+    if (killHoldActive()) {
+      const s = Math.ceil((killHoldUntil() - Date.now()) / 1000);
+      setStatus(`🔫 Kill page open — actions held ${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`);
+      schedLoop(5000); return;
+    }
+
     if (!st.player) { getPlayerName(); schedLoop(3000); return; }
 
     checkJailAny();
@@ -17370,6 +17775,12 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
         const handled = await doAutoAddOcList();
         if (handled) { schedLoop(3000); return; }
       }
+    }
+
+    // Network invite to accept · airport to take over (2000.362)
+    if (!st.inJail && !st.acting) {
+      try { if (netJoinStep()) { schedLoop(4000); return; } } catch(e) { console.warn(APP_TAG, '[NETJOIN]', e); }
+      try { if (airportStep()) { schedLoop(4000); return; } } catch(e) { console.warn(APP_TAG, '[AIRPORT]', e); }
     }
 
     // Pending invite URLs
@@ -17500,6 +17911,9 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
           setStatus(`IN JAIL${left}${st.pending?` (resume ${st.pending})`:''} ${pend}`);
         }
       } else {
+        // Hurt → hold every action until healed (2000.362).
+        if (healthLockHold()) { schedLoop(5000); return; }
+
         if (st.pending) {
           if (st.pending === 'crime' && st.crime) { if(pg==='crimes') doCrime(); else safeNav('/authenticated/crimes.aspx?'+Date.now()); schedLoop(1800+Math.floor(Math.random()*1400)); return; }
           if (st.pending === 'gta' && st.gta) { if(pg==='gta') doGta(); else safeNav('/authenticated/crimes.aspx?p=g&'+Date.now()); schedLoop(1800+Math.floor(Math.random()*1400)); return; }
@@ -17508,7 +17922,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
         }
 
         // A garage pass in progress keeps the garage due (multi-page, 2000.361).
-        const garageOd = st.garage && (garagePassActive() || now - st.lastGarage >= cfg.garageInt*1000);
+        const garageOd = garageDue();
         // true = it clicked a postback or is waiting on one — stop here so nothing
         // below navigates away and cancels it.
         if (garageOd && pg === 'garage' && doGarage()) { schedLoop(2500 + Math.floor(Math.random()*1500)); return; }
@@ -17520,7 +17934,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
         const gtaRdy   = st.gta   && cooldownElapsed('gta',   st.lastGta,   cfg.gtaInt)   && !dailyLimitReached('gta');
         const boozeRdy = st.booze && cooldownElapsed('booze', st.lastBooze, cfg.boozeInt) && !dailyLimitReached('booze');
         const jailRdy  = st.jail  && cooldownElapsed('jail',  st.lastJail,  cfg.jailInt);
-        const garageRdy= st.garage && (garagePassActive() || now - st.lastGarage >= cfg.garageInt*1000);
+        const garageRdy= garageDue();
 
         /* Scrap sits at the BOTTOM of the priority list deliberately. It has no
          * cooldown of its own and would otherwise starve the timed actions, which
@@ -17601,6 +18015,67 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
 
   /* === INIT === */
 
+  /* === KILL-PAGE HOLD (2000.362, from 4.20.324) ===
+   * Opening kill.aspx yourself holds every action for 10 minutes, so Jarvis does
+   * not navigate the tab away (or start busting, travelling…) while you are
+   * lining up a shot. Leaving the kill page in THAT tab cuts what is left to 60s.
+   * localStorage, so a kill page open in a second tab holds the master tab too.
+   * Jarvis never opens kill.aspx itself, so every visit is yours. Heal, the
+   * staff-mail check and the alert queues still run; a bar on the page shows the
+   * time left with "Resume now". */
+  const LS_KILL_HOLD = 'cbKillHoldUntil';
+  const KILL_HOLD_MS = 10 * 60 * 1000;
+  function killHoldUntil() { return parseInt(localStorage.getItem(LS_KILL_HOLD) || '0', 10) || 0; }
+  function killHoldPageMark() {
+    try {
+      if (/\/authenticated\/kill\.aspx/i.test(location.pathname)) {
+        localStorage.setItem(LS_KILL_HOLD, String(Date.now() + KILL_HOLD_MS));
+        sessionStorage.setItem('cbKillHoldTab', '1');
+        console.log(`${APP_TAG}[KILL] Kill page opened — holding actions for 10 min`);
+      } else if (sessionStorage.getItem('cbKillHoldTab') === '1') {
+        sessionStorage.removeItem('cbKillHoldTab');
+        if (killHoldUntil() > Date.now() + 60000) {
+          localStorage.setItem(LS_KILL_HOLD, String(Date.now() + 60000));
+          console.log(`${APP_TAG}[KILL] Left the kill page — resuming in 60s`);
+        }
+      }
+    } catch(_) {}
+  }
+  function killHoldActive() {
+    const u = killHoldUntil();
+    if (u > Date.now()) return true;
+    if (u) { localStorage.removeItem(LS_KILL_HOLD); console.log(`${APP_TAG}[KILL] Kill-page hold over — resuming`); }
+    return false;
+  }
+  function killHoldBar() {
+    const paint = () => {
+      try {
+        const left = killHoldUntil() - Date.now();
+        let el = document.getElementById('jb-killhold');
+        if (left <= 0 || isHalted()) { if (el) el.remove(); return; }
+        if (!el) {
+          el = document.createElement('div');
+          el.id = 'jb-killhold';
+          el.style.cssText = 'position:fixed;bottom:12px;left:0;right:0;margin:0 auto;width:max-content;max-width:95vw;z-index:2147483646;background:#1a1a1a;color:#ffb74d;font:bold 13px monospace;padding:6px 10px;border:1px solid #ffb74d;border-radius:6px;display:flex;align-items:center;gap:10px;';
+          const t = document.createElement('span');
+          const b = document.createElement('button');
+          b.textContent = '▶ Resume now';
+          b.style.cssText = 'background:#2e7d32;color:#fff;border:none;border-radius:4px;padding:3px 8px;font:bold 11px monospace;cursor:pointer;';
+          b.addEventListener('click', () => {
+            localStorage.removeItem(LS_KILL_HOLD); sessionStorage.removeItem('cbKillHoldTab');
+            el.remove(); console.log(`${APP_TAG}[KILL] Hold cleared by hand — resuming`);
+          });
+          el.appendChild(t); el.appendChild(b);
+          document.documentElement.appendChild(el);
+        }
+        const s = Math.ceil(left / 1000);
+        el.firstChild.textContent = `🔫 Kill page — Jarvis resumes in ${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`;
+      } catch(_) {}
+    };
+    paint();
+    setInterval(paint, 1000);
+  }
+
   function init() {
     if (document.readyState === 'loading') {
       // Deferred start — outside the try/catch at the bottom of the file, so it
@@ -17622,7 +18097,10 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
       }
     }
     tabs.check();
+    killHoldPageMark();   // before anything can navigate (2000.362)
+    try { cheyLearnFromOc(); } catch(_){}
     buildUI();
+    try { killHoldBar(); } catch(_){}
     try { localStorage.setItem('cbDiagLastLoad', JSON.stringify({ t: Date.now(), u: (location.pathname + location.search).replace(/[?&]_?=?\d{10,}/g, '').slice(0, 120) })); } catch(_){}
     try { updateXpUI(); } catch(_){} // paint saved XP/rank straight away so it doesn't blank on load
 
