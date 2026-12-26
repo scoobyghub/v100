@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.365
+// @version      2000.366
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.365
+/*  Jarvis Bot 2000.366
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -242,9 +242,100 @@ try { (function () {
       setTimeout(() => { try { let who = '?'; try { who = st.player || '?'; } catch (_) {} if (ntfy.httpErr) sendNtfy(`⚠️ TMN HTTP ${status} — ${who}`, `HTTP ${status} from ${label}`, 3, ['warning']); } catch (_) {} }, 0);
     } catch (_) {}
   }
-  const fetch = (...a) => __jbNativeFetch(...a).then(
+  /* === SERVER HIT COUNTER (2000.366) ===
+   * Counts every request this browser makes to the game on this account: page
+   * loads (navigations and postbacks alike), Jarvis's background fetches, and
+   * the game's own status refresh. Local bookkeeping only — it sends nothing.
+   * Hourly buckets, 25h kept (localStorage cbHits). Settings → System shows it
+   * and "Copy diagnostics" carries it. Pictures/css/js are not counted. */
+  const LS_HITS = 'cbHits';
+  const _jbGameHost = h => /(^|\.)tmn2010\.net$/i.test(h) || h === location.hostname;
+  function jbHit(kind, u) {
+    try {
+      const x = new URL(String((u && u.url) || u), location.href);
+      if (!_jbGameHost(x.hostname)) return;
+      let label = x.pathname.replace(/^\/authenticated\//i, '').replace(/^\//, '').replace(/\.aspx$/i, '').toLowerCase() || 'home';
+      const p = x.searchParams.get('p');
+      if (p && /^[a-z]{1,4}$/i.test(p) && !/^hndlr/.test(label)) label += '?p=' + p.toLowerCase();
+      const h = Math.floor(Date.now() / 3600000);
+      const d = JSON.parse(localStorage.getItem(LS_HITS) || '{}') || {};
+      const b = d[h] || (d[h] = { p: 0, f: 0, x: {} });
+      b[kind === 'page' ? 'p' : 'f']++;
+      const k = (kind === 'page' ? '' : '~') + label;   // ~ marks a background request
+      if (b.x[k] || Object.keys(b.x).length < 40) b.x[k] = (b.x[k] || 0) + 1;
+      for (const o in d) if (+o < h - 25) delete d[o];
+      localStorage.setItem(LS_HITS, JSON.stringify(d));
+    } catch (_) {}
+  }
+  try { if (window.top === window.self) jbHit('page', location.href); } catch (_) {}
+  // { hour: last full hour (or null), avg per recorded full hour, hours, top: [[label, per hour]…], now }
+  function jbHitStats() {
+    let d = {}; try { d = JSON.parse(localStorage.getItem(LS_HITS) || '{}') || {}; } catch (_) {}
+    const h = Math.floor(Date.now() / 3600000);
+    // The first recorded hour is a part hour — leave it out of the average when there are others.
+    let full = Object.keys(d).map(Number).filter(k => k < h && k >= h - 24).sort((a, b) => a - b);
+    if (full.length > 1) full = full.slice(1);
+    const tot = b => (b ? (b.p || 0) + (b.f || 0) : 0);
+    const sum = {}; let all = 0;
+    full.forEach(k => { all += tot(d[k]); for (const l in d[k].x) sum[l] = (sum[l] || 0) + d[k].x[l]; });
+    const n = full.length;
+    return {
+      last: d[h - 1] ? { total: tot(d[h - 1]), pages: d[h - 1].p || 0, bg: d[h - 1].f || 0 } : null,
+      now: tot(d[h]), hours: n, avg: n ? Math.round(all / n) : 0,
+      top: Object.entries(sum).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([l, c]) => [l, Math.round(c / n * 10) / 10])
+    };
+  }
+  function jbHitText() {
+    const s = jbHitStats();
+    const parts = [];
+    parts.push(s.last ? `last full hour ${s.last.total} (${s.last.pages} pages, ${s.last.bg} background)` : 'no full hour recorded yet');
+    if (s.hours > 1) parts.push(`average ${s.avg} an hour over ${s.hours}h`);
+    parts.push(`this hour so far ${s.now}`);
+    return parts.join(' · ') + (s.top.length ? ' — most per hour: ' + s.top.map(([l, c]) => `${l.replace(/^~/, '')}${l[0] === '~' ? ' (bg)' : ''} ${c}`).join(', ') : '');
+  }
+
+  /* === NETWORK GUARD (2000.366) ===
+   * Your own connection dropping leaves the tab stranded on the browser's "no
+   * internet" page, where no script runs. With this on, the first sign of it —
+   * the browser says it is offline, or a request to the game gets no answer at
+   * all — holds everything until the game answers again. The reference pings
+   * the game every 15s all day for this (240 requests an hour); this sends
+   * nothing while things work, and one small picture request at 5s, 15s, 30s
+   * then every 60s while it is down. Never while stopped. Off by default. */
+  let _netDown = 0, _netTries = 0, _netTimer = null;
+  function _netGuardOn() { try { return !!GM_getValue('cbNetGuardOn', false) && !GM_getValue('cbHalted', false); } catch (_) { return false; } }
+  function netHoldStart(why) {
+    if (_netDown || _jbUnloading || !_netGuardOn()) return;
+    _netDown = Date.now(); _netTries = 0;
+    console.warn('[JB][NET] Holding — ' + why);
+    clearTimeout(_netTimer); _netTimer = setTimeout(netProbe, 5000);
+  }
+  async function netProbe() {
+    if (!_netDown) return;
+    if (!_netGuardOn()) { _netDown = 0; return; }
+    const again = () => { _netTries++; clearTimeout(_netTimer); _netTimer = setTimeout(netProbe, [15000, 30000][_netTries - 1] || 60000); };
+    if (navigator.onLine === false) { again(); return; }
+    try {
+      const ac = new AbortController(), t = setTimeout(() => ac.abort(), 10000);
+      jbHit('bg', '/images/no_messages.gif');
+      try { await __jbNativeFetch('/images/no_messages.gif?_=' + Date.now(), { cache: 'no-store', signal: ac.signal }); }
+      finally { clearTimeout(t); }
+      console.log('[JB][NET] Connection back after ' + Math.round((Date.now() - _netDown) / 1000) + 's — carrying on');
+      _netDown = 0;
+    } catch (_) { again(); }
+  }
+  function jbNetFail(u) {
+    try { if (_jbGameHost(new URL(String((u && u.url) || u), location.href).hostname)) netHoldStart('a request to the game got no answer'); } catch (_) {}
+  }
+  try {
+    window.addEventListener('offline', () => netHoldStart('the browser says it is offline'));
+    window.addEventListener('online',  () => { if (_netDown) { clearTimeout(_netTimer); _netTimer = setTimeout(netProbe, 1500); } });
+    if (navigator.onLine === false) netHoldStart('the browser says it is offline');
+  } catch (_) {}
+
+  const fetch = (...a) => (jbHit('bg', a[0]), __jbNativeFetch(...a)).then(
     r => { if (r && !r.ok && r.status) { jbErrNote('H', ['HTTP ' + r.status + ' from', _jbUrlLabel(a[0])]); jbHttpAlert(r.status, a[0]); } return r; },
-    e => { if (!_jbUnloading && !(e && e.name === 'AbortError')) jbErrNote('H', ['Request failed:', _jbUrlLabel(a[0]), e]); throw e; });
+    e => { if (!_jbUnloading && !(e && e.name === 'AbortError')) { jbErrNote('H', ['Request failed:', _jbUrlLabel(a[0]), e]); jbNetFail(a[0]); } throw e; });
   try {
     window.addEventListener('error', ev => {
       try {
@@ -284,10 +375,74 @@ try { (function () {
     }
   } catch (_) {}
 
+  /* === PAGE CAME BACK AS A SERVER ERROR → TRY AGAIN (2000.366, from 4.20.324) ===
+   * Until now the loop simply carried on from a 503 page (which has no status
+   * bar, no buttons and no jail text), and the login page never recovered at
+   * all. Now the page is recognised — by its real status, or by a short body
+   * that reads like an IIS / proxy error — everything on it stands down
+   * (_jbPageErr: mainLoop, safeNav, initLogin), and it is re-opened after
+   * 8s · 15s · 30s · 1m · 2m · 5m, then every 10 min, so a server that is down is
+   * asked less and less. Always a GET, never an accept/logout link; from the 3rd
+   * try the crimes page instead, in case one address is what is broken. */
+  let _jbPageErr = 0;
+  (function jbPageErrWatch() {
+    try { if (window.top !== window.self) return; } catch (_) { return; }
+    const LS_N = 'cbPageErrN';
+    const WAITS = [8, 15, 30, 60, 120, 300, 600];
+    const check = () => {
+      let code = 0;
+      try {
+        const nav = (performance.getEntriesByType && performance.getEntriesByType('navigation')[0]) || null;
+        const rs = nav && typeof nav.responseStatus === 'number' ? nav.responseStatus : 0;
+        if (rs >= 500 && rs <= 599) code = rs;
+        else if (!document.getElementById('aspnetForm') && !document.querySelector('[id^="ctl00_"]')) {
+          const t = ((document.title || '') + ' ' + ((document.body && document.body.textContent) || '')).replace(/\s+/g, ' ').trim();
+          const m = t.length < 3000 && t.match(/\b50[0234]\b/);
+          if (m && /Service (?:Temporarily )?Unavailable|Bad Gateway|Gateway Time-?out|Internal Server Error|HTTP Error|Server Error/i.test(t)) code = parseInt(m[0], 10);
+        }
+      } catch (_) {}
+      if (!code) { try { localStorage.removeItem(LS_N); } catch (_) {} return; }
+      _jbPageErr = code;
+      const n = (parseInt(localStorage.getItem(LS_N) || '0', 10) || 0) + 1;
+      localStorage.setItem(LS_N, String(n));
+      const wait = WAITS[Math.min(n, WAITS.length) - 1];
+      const login = /login\.aspx/i.test(location.pathname);
+      const go = () => {
+        let to = location.pathname + location.search;
+        if (/[?&](act|accept|ocid|pos)=/i.test(location.search)) to = location.pathname;
+        if (login) to = '/login.aspx';
+        else if (n >= 3 || !/^\/authenticated\//i.test(location.pathname)) to = '/authenticated/crimes.aspx';
+        location.replace(location.origin + to);
+      };
+      let stopped = false; try { stopped = !!GM_getValue('cbHalted', false); } catch (_) {}
+      const until = Date.now() + wait * 1000 + Math.floor(Math.random() * 3000);
+      const box = document.createElement('div');
+      Object.assign(box.style, { position: 'fixed', left: '0', right: '0', top: '0', zIndex: '2147483646', background: '#a4262c', color: '#fff',
+        font: '600 14px Segoe UI,sans-serif', padding: '10px 14px', textAlign: 'center' });
+      const txt = document.createElement('span');
+      const mk = (label, fn) => { const b = document.createElement('button'); b.textContent = label;
+        Object.assign(b.style, { marginLeft: '10px', padding: '3px 10px', cursor: 'pointer', border: 'none', borderRadius: '3px', font: '600 12px Segoe UI,sans-serif' });
+        b.addEventListener('click', fn); return b; };
+      let iv = null;
+      const paint = () => {
+        const s = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+        txt.textContent = `Jarvis: the game answered with error ${code}` + (stopped ? ' (Jarvis is stopped — not retrying by itself)'
+          : ` — trying again in ${s >= 60 ? Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's' : s + 's'} (try ${n})`);
+        if (!stopped && s <= 0) { clearInterval(iv); go(); }
+      };
+      box.append(txt, mk('Retry now', () => { clearInterval(iv); go(); }), mk('✕', () => { clearInterval(iv); box.remove(); _jbPageErr = 0; }));
+      document.documentElement.appendChild(box);
+      paint(); iv = setInterval(paint, 1000);
+      console.warn(`[JB] Page came back as HTTP ${code} — retry ${n} in ${wait}s`);
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', check, { once: true });
+    else check();
+  })();
+
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.365';
+  const APP_VERSION = '2000.366';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -1144,6 +1299,93 @@ try { (function () {
       return false;
     }
 
+    /* === LOGIN PAGE: BANNED / KILLED, NO FORM, NO CAPTCHA, RANDOM DELAY (2000.366) === */
+
+    /* The game says so on the login page: #ctl00_main_pnlBanned /
+     * #ctl00_main_lblBanReason, or #ctl00_main_pnlDead / #ctl00_main_lblKillDate
+     * (ids from 4.20.324, not captured by us). Logging in again and again
+     * against either is pointless and looks it. One alert per distinct message;
+     * a ban is looked at again every ~30 min, a death never by itself. */
+    function bannedOrKilled() {
+      const shown = id => { const e = document.getElementById(id); return e && getComputedStyle(e).display !== 'none' ? e : null; };
+      const ban = shown('ctl00_main_pnlBanned') || shown('ctl00_main_lblBanReason');
+      const dead = shown('ctl00_main_pnlDead') || shown('ctl00_main_lblKillDate');
+      const el = ban || dead;
+      const txt = el ? (el.textContent || '').replace(/\s+/g, ' ').trim() : '';
+      if (!txt) return false;
+      const kind = ban ? 'BANNED' : 'KILLED';
+      const key = kind + '|' + txt.slice(0, 200);
+      showOverlay((ban ? '⛔ This account is BANNED' : '☠️ This account was KILLED') + '\n' + txt.slice(0, 200) +
+        '\nAuto-login is off' + (ban ? ' — checking again in 30 min' : ''));
+      console.warn('[JB Login] ' + kind + ' — not logging in: ' + txt.slice(0, 200));
+      if (localStorage.getItem('cbLoginBanKey') !== key) {
+        localStorage.setItem('cbLoginBanKey', key);
+        const who = GM_getValue('cbPlayer', '') || '?';
+        loginStuckTelegram((ban ? '⛔ <b>ACCOUNT BANNED</b>' : '☠️ <b>ACCOUNT KILLED</b>') + '\n' + who + ' | ' + fmtDate() + '\n' +
+          txt.slice(0, 300).replace(/&/g, '&amp;').replace(/</g, '&lt;') + '\nAuto-login is stopped.');
+        loginLoopNtfy((ban ? '⛔ BANNED — ' : '☠️ KILLED — ') + who, txt.slice(0, 300));
+      }
+      if (ban) setTimeout(reloadCleanLogin, (30 + Math.random() * 8) * 60000);
+      return true;
+    }
+
+    /* No username/password boxes on the page (an error page, a half-loaded one):
+     * this used to end here for good, with nothing to reload it. */
+    function loginNoForm() {
+      const n = (parseInt(localStorage.getItem('cbLoginNoForm') || '0', 10) || 0) + 1;
+      localStorage.setItem('cbLoginNoForm', String(n));
+      const mins = [1, 2, 5, 10][Math.min(n, 4) - 1];
+      console.warn('[JB Login] No login form on this page — opening it again in ' + mins + 'm (try ' + n + ')');
+      showOverlay('⚠️ No login form on this page\nopening it again in ' + mins + ' min');
+      setTimeout(reloadCleanLogin, mins * 60000 + Math.floor(Math.random() * 10000));
+      loginStuckTick();
+      setInterval(loginStuckTick, 20000);
+    }
+
+    /* Random wait before auto-login (Settings → System → Login; off by default).
+     * Rolled once per arrival and kept, so reloads cannot shorten or restart it.
+     * The form is filled, so you can always log in by hand meanwhile. */
+    function loginDelayHold() {
+      const K = 'cbLoginDelayHold';
+      const range = String(GM_getValue('cbLoginDelay', '') || '');
+      const m = range.match(/^(\d+)-(\d+)$/);
+      if (!m) { localStorage.removeItem(K); return false; }
+      let d = null; try { d = JSON.parse(localStorage.getItem(K) || 'null'); } catch(_) {}
+      if (!d || d.r !== range) {
+        const lo = +m[1], hi = Math.max(+m[2], +m[1]);
+        d = { r: range, until: Date.now() + Math.round((lo + Math.random() * (hi - lo)) * 60000) };
+        localStorage.setItem(K, JSON.stringify(d));
+      }
+      if (Date.now() >= d.until) return false;
+      console.log('[JB Login] Waiting ' + Math.ceil((d.until - Date.now()) / 60000) + ' min before logging in (random login delay)');
+      const go = () => { d.until = 0; localStorage.setItem(K, JSON.stringify(d)); reloadCleanLogin(); };
+      const b = document.createElement('button');
+      b.textContent = 'Log in now';
+      Object.assign(b.style, { display:'block', margin:'8px auto 0', padding:'5px 12px', cursor:'pointer',
+        background:'#0078d4', color:'#fff', border:'none', borderRadius:'3px', font:'600 13px Segoe UI,sans-serif' });
+      b.addEventListener('click', go);
+      const paint = () => {
+        const s = Math.ceil((d.until - Date.now()) / 1000);
+        if (s <= 0) { clearInterval(iv); go(); return; }
+        showOverlay('⏳ Random login delay\nlogging in in ' + Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'));
+        overlay.appendChild(b); overlay.style.pointerEvents = 'auto';
+      };
+      const iv = setInterval(paint, 1000);
+      paint();
+      return true;
+    }
+
+    /* The captcha never appeared (its script failed to load): nothing on the page
+     * can recover that, so open a clean login page after 4 minutes. */
+    const _lpLoadedAt = Date.now();
+    function captchaMissing() {
+      if (Date.now() - _lpLoadedAt < 4 * 60000) return false;
+      if (!document.getElementById(BID) || tokenFields().length) return false;
+      if (document.querySelector('iframe[src*="recaptcha"],iframe[src*="challenges.cloudflare"],iframe[src*="turnstile"],iframe[src*="hcaptcha"]')) return false;
+      const f = document.activeElement;
+      return !(f && /^(input|textarea)$/i.test(f.tagName));   // not while you are typing
+    }
+
     function nudgeLoginFields() {
       try {
         const u = document.getElementById(UID), p = document.getElementById(PID);
@@ -1161,6 +1403,11 @@ try { (function () {
 
     function loginStuckTick() {
       const now = Date.now();
+      if (captchaMissing()) {
+        console.warn('[JB Login] No captcha after 4 min — opening a clean login page');
+        showOverlay('🔄 The captcha never loaded\nopening the page again…');
+        reloadCleanLogin(); return;
+      }
       const since = parseInt(localStorage.getItem(LS_LP_SINCE) || '0', 10);
       if (!since) { localStorage.setItem(LS_LP_SINCE, String(now)); return; }
       if (now - since < LP_STUCK_MS) return;
@@ -1369,6 +1616,7 @@ try { (function () {
     }
 
     function initLogin() {
+      if (_jbPageErr) return;   // a server error page — see PAGE CAME BACK AS A SERVER ERROR
       resetLogin();
 
       /* Halted — do not log back in.
@@ -1454,7 +1702,13 @@ try { (function () {
         }
       }
 
-      if (!fillCreds()) return;
+      if (bannedOrKilled()) return;
+
+      if (!fillCreds()) {
+        if (!credsMissing()) loginNoForm();
+        return;
+      }
+      localStorage.removeItem('cbLoginNoForm');
 
       // Online-watch logout window: stay signed out until it expires.
       const owUntil = GM_getValue('cbOwLogoutUntil', 0);
@@ -1465,6 +1719,8 @@ try { (function () {
         setTimeout(reloadCleanLogin, 60000);
         return;
       }
+
+      if (loginDelayHold()) return;   // random login delay (2000.366)
 
       // Login loop guard (2000.363) — see LOGIN LOOP GUARD above.
       if (GM_getValue('cbLoginLoopGuard', true)) { if (loginLoopGuard()) return; }
@@ -1496,7 +1752,7 @@ try { (function () {
     localStorage.removeItem(LS_LO_TS);
     // We are in — retire the stuck-login watchdog's stamps so the next visit to
     // the login page starts its clock from scratch.
-    ['cbLoginPageSince','cbLoginPageAlerted','cbLoginPageNudged'].forEach(k => localStorage.removeItem(k));
+    ['cbLoginPageSince','cbLoginPageAlerted','cbLoginPageNudged','cbLoginNoForm','cbLoginDelayHold','cbLoginBanKey'].forEach(k => localStorage.removeItem(k));
     if (localStorage.getItem('cbLoginLoopHalt') === '1') {   // signed in after all — the loop stop has done its job (2000.363)
       ['cbLoginArrivals','cbLoginLoopHalt','cbLoginLoopAlerted'].forEach(k => localStorage.removeItem(k));
       console.log(APP_TAG, '[LOGIN] Signed in — login loop stop cleared');
@@ -1555,7 +1811,7 @@ try { (function () {
     boozeBuy:    GM_getValue('cbBoozeBuy', 5),
     boozeSell:   GM_getValue('cbBoozeSell', 1),
     healthInt:   GM_getValue('cbHealthInt', 30),
-    garageInt:   GM_getValue('cbGarageInt', 300),
+    garageInt:   GM_getValue('cbGarageInt', 1800),   // was 300; the reference's 30 min since 2000.366
     // 2000.362 (as 4.20.324): pages per normal garage pass, and selling held to
     // the 23:45–00:30 game-time window (crush and VIP repair still run any time).
     garageMaxPages: GM_getValue('cbGarageMaxPages', 4),
@@ -1609,6 +1865,14 @@ try { (function () {
     // Heal credit floor (2000.365, as 4.20.324's tmnHealCreditFloor): no heal
     // buys while credits are at or below this. 0 = stop only when out (< 10).
     healCreditFloor: GM_getValue('cbHealCreditFloor', 0),
+    // 2000.366
+    ocReinvite:  GM_getValue('cbOcReinvite', true),    // re-invite an OC seat that comes open again
+    ocAdsSeats:  GM_getValue('cbOcAdsSeats', false),   // fill OC seats from the OC ads board
+    ocTeamCheck: GM_getValue('cbOcTeamCheck', true),   // alert when the finished OC's team is not who you invited
+    missionClaim:GM_getValue('cbMissionClaim', true),  // press "Claim reward"
+    xpCapLearn:  GM_getValue('cbXpCapLearn', true),    // notice when an action has stopped earning XP today
+    xpCapJail:   GM_getValue('cbXpCapJail', true),     // …and rest jail for the day
+    xpCapActs:   GM_getValue('cbXpCapActs', false),    // …and crime / GTA / booze too
     // Smart action picking: crime by success %, booze by rank carry limit.
     smartPick:    GM_getValue('cbSmartPick', false),
     // DTM partner kick: drop a partner who never accepts / sits offline.
@@ -2002,8 +2266,19 @@ try { (function () {
     { key:'ocGear',      label:'OC gear bought/missing', def:true  },
     { key:'netJoin',     label:'Network joined',        def:true  },
     { key:'airport',     label:'Airport take-over',     def:true  },
-    { key:'ocPayout',    label:'OC payout',             def:true  }
+    { key:'ocPayout',    label:'OC payout',             def:true  },
+    { key:'ocTeam',      label:'OC team changed',       def:true  },
+    { key:'xpCap',       label:'No more XP today',      def:true  }
   ];
+
+  /* FEWER REQUESTS (2000.366). Garage every 5 min cost 12+ page loads an hour
+   * against the reference's 30 min, and the online watch read the players page
+   * every 60s against its 300s. Only a value still on the OLD DEFAULT is moved. */
+  if (!GM_getValue('cbHits366Migrated', false)) {
+    GM_setValue('cbHits366Migrated', true);
+    if (Number(cfg.garageInt) === 300) { cfg.garageInt = 1800; GM_setValue('cbGarageInt', 1800); }
+    if (Number(GM_getValue('cbOwSec', 0)) === 60) GM_setValue('cbOwSec', 180);
+  }
 
   const tgMsgOn = {};
   TG_MSGS.forEach(m => { tgMsgOn[m.key] = GM_getValue('cbTgMsg_'+m.key, m.def); });
@@ -2723,7 +2998,7 @@ try { (function () {
 
   /* === ONLINE WATCH CONFIG === */
 
-  const OW_MAX = 20, OW_DEF_SEC = 60, OW_MIN_SEC = 20;
+  const OW_MAX = 20, OW_DEF_SEC = 180, OW_MIN_SEC = 20;   // 60 until 2000.366 — fewer requests
 
   // Per-player actions — each watched name fires only the actions ticked for it.
   const OW_ACTIONS = [
@@ -3602,6 +3877,8 @@ try { (function () {
       rankLastSeen: (() => { try { return rankState.lastName || '(none)'; } catch (_) { return '?'; } })(),
       discordLog: J('cbDcLog', []).slice().reverse().map(r => `${tm(r.t)}  ${r.ev}${r.title ? '  "' + r.title + '"' : ''}${r.n ? '  try ' + r.n : ''}${r.x ? '  · ' + r.x : ''}`),
       rankUps: J('cbRankUpLog', []).slice().reverse().map(r => `${tm(r.t)}  ${r.from} → ${r.to}  · Discord: ${r.dc}  [${r.page || ''}]`),
+      serverHits: jbHitText(),
+      xpCaps: (() => { try { return xpCapText(); } catch (_) { return '?'; } })(),
       alertChannels: `Telegram ${tg.enabled ? 'on' : 'off'} · Discord ${dcConfigured() ? 'on' : 'off'} · NTFY ${ntfyConfigured() ? 'on' : 'off'}`
     };
     return JSON.stringify(rep, null, 2);
@@ -6084,6 +6361,7 @@ try { (function () {
   // used by the held-loop staff-mail check, which may run during sleep.
   function gmGet(url, quiet) {
     if (isHalted()) return Promise.reject(new Error('halted'));
+    jbHit('bg', url);
     return new Promise((res, rej) => {
       GM_xmlhttpRequest({
         method:'GET', url, timeout:GM_TIMEOUT,
@@ -6340,9 +6618,19 @@ try { (function () {
     if (!(String(sender).toLowerCase() === 'system' || NET_INVITE_SUBJ_RE.test(subject))) return;
     if (netSeen(mailId) || netInNetwork()) return;
     if (isOlderThan(parseTmnDate(rowTxt), 24 * 3600000)) { netMarkSeen(mailId); return; }
-    netMarkSeen(mailId);   // looked at once, whatever it turns out to be
-    const r = await gmGet(toAuthUrl(href));
+    /* Seen only once it has really been READ, or after 3 goes (2000.366). It was
+     * marked first, so a page change or a failed request during the read lost
+     * the invite for good. */
+    const T = opJ('cbNetJoinTries', {});
+    T[mailId] = (T[mailId] || 0) + 1;
+    Object.keys(T).slice(0, -20).forEach(k => delete T[k]);
+    opSet('cbNetJoinTries', T);
+    if (T[mailId] >= 3) netMarkSeen(mailId);
+    let r;
+    try { r = await gmGet(toAuthUrl(href)); }
+    catch(e) { console.warn(`${APP_TAG}[NETJOIN] Mail ${mailId} could not be read (try ${T[mailId]}/3)`, e && e.message || e); return; }
     if (!/\/authenticated\/mailbox\.aspx/i.test(r.finalUrl)) return;
+    netMarkSeen(mailId);   // read — whatever it turns out to be, once is enough
     const doc = new DOMParser().parseFromString(r.html, 'text/html');
     const link = netAcceptLink(doc);
     const panel = doc.getElementById('ctl00_main_pnlMailRead');
@@ -6475,8 +6763,13 @@ try { (function () {
   }
   function opMoney(n) { return '$' + Number(n || 0).toLocaleString('en-GB'); }
   // From checkMail, synchronously, the moment a NEW completion mail is seen.
+  // Wanted for the payout, or to compare the team with who you invited (2000.366).
+  function ocTeamSent() {
+    const t = opJ(LS_OC_TEAM_SENT, null);
+    return cfg.ocTeamCheck && t && t.at && Date.now() - t.at < 12 * 3600000 ? t : null;
+  }
   function ocPayNoteMail(mid, href) {
-    if (!cfg.ocPayoutOn || !mid || !href) return;
+    if ((!cfg.ocPayoutOn && !ocTeamSent()) || !mid || !href) return;
     const done = opJ(LS_OCPAY_DONE, []);
     const wait = opJ(LS_OCPAY_MAILS, []);
     if (done.includes(String(mid)) || wait.some(w => w.mid === String(mid))) return;
@@ -6490,13 +6783,14 @@ try { (function () {
   }
   // Fire-and-forget from mainLoop: read one queued mail, build the payments.
   async function ocPayRead() {
-    if (!cfg.ocPayoutOn || _ocPayBusy || isHalted() || !tabs.isMaster) return;
+    if ((!cfg.ocPayoutOn && !cfg.ocTeamCheck) || _ocPayBusy || isHalted() || !tabs.isMaster) return;
     const wait = opJ(LS_OCPAY_MAILS, []);
     if (!wait.length) return;
     const w = wait[0];
     if (Date.now() - (w.at || 0) > 24 * 3600000 || (w.tries || 0) >= 5) {
       opSet(LS_OCPAY_MAILS, wait.slice(1));
       console.warn(`${APP_TAG}[OCPAY] Gave up reading OC mail ${w.mid}`);
+      if (cfg.ocPayoutOn) tgMsg('ocPayout', `⚠️ <b>OC payout NOT worked out</b>\n${esc(st.player||'?')} | the OC mail could not be read — if you led it, pay the team by hand.`);
       return;
     }
     if (Date.now() - (w.lastTry || 0) < 30000) return;
@@ -6519,6 +6813,8 @@ try { (function () {
       const clean = s => String(s || '').replace(/[!.,;:]+$/, '').trim();
       const commander = clean(rm[1]);
       if (commander.toLowerCase() !== me) { console.log(`${APP_TAG}[OCPAY] ${commander} led that OC, not you — nothing to pay`); return; }
+      ocTeamCompare({ tp: clean(rm[2]), wm: clean(rm[3]), ee: clean(rm[4]) });
+      if (!cfg.ocPayoutOn) return;
       const pct = Math.max(1, Math.min(33, parseInt(cfg.ocPayoutPct, 10) || 25));
       const amount = Math.floor(total * pct / 100);
       const names = [...new Set([rm[2], rm[3], rm[4]].map(clean).filter(n => n && n.toLowerCase() !== me))];
@@ -6532,6 +6828,22 @@ try { (function () {
       console.warn(`${APP_TAG}[OCPAY] reading mail ${w.mid} failed`, e && e.message || e);
     } finally { _ocPayBusy = false; }
   }
+  /* === OC TEAM CHECK (2000.366, from 4.20.324) ===
+   * The completion mail names who really sat in each seat. Compared with who
+   * was invited when the OC was committed; any difference is one alert. */
+  const LS_OC_TEAM_SENT = 'cbOcTeamSent';   // {tp, wm, ee, at}
+  function ocTeamCompare(real) {
+    const sent = ocTeamSent();
+    if (!sent) return;
+    localStorage.removeItem(LS_OC_TEAM_SENT);
+    const diff = [['TP', 'tp'], ['WM', 'wm'], ['EE', 'ee']]
+      .filter(([, k]) => sent[k] && real[k] && normName(sent[k]) !== normName(real[k]))
+      .map(([l, k]) => `${l}: ${real[k]} (invited ${sent[k]})`);
+    if (!diff.length) return;
+    console.warn(`${APP_TAG}[OC] Team was not who you invited — ${diff.join(' · ')}`);
+    tgMsg('ocTeam', `👥 <b>OC team was not who you invited</b>\n${esc(st.player||'?')}\n${diff.map(esc).join('\n')}`);
+  }
+
   // mainLoop step. true = it navigated or clicked.
   function ocPayStep() {
     if (!cfg.ocPayoutOn) return false;
@@ -6550,7 +6862,12 @@ try { (function () {
       const cashNow = opCash(document);
       const msg = onPage ? (document.getElementById('ctl00_lblMsg')?.textContent || '').replace(/\s+/g, ' ').trim() : '';
       if (cashNow === null) return false;
-      if ((fly.cashBefore - cashNow >= item.amount) || /\b(sent|transferred|successful)/i.test(msg)) {
+      /* The cash is the evidence; the wording only counts when it is not a
+       * refusal (2000.366) — "could not be sent" and "unsuccessful" both
+       * contain a success word. */
+      const saidSent = /\b(sent|transferred|successful(ly)?)\b/i.test(msg) &&
+        !/\b(not|cannot|can.?t|couldn.?t|wasn.?t|unable|failed|unsuccessful\w*|error)\b/i.test(msg);
+      if ((fly.cashBefore - cashNow >= item.amount) || saidSent) {
         q.shift(); save(); localStorage.removeItem(LS_OCPAY_FLY);
         console.log(`${APP_TAG}[OCPAY] Sent ${opMoney(item.amount)} to ${item.name}${msg ? ' — game: ' + msg : ''}`);
         tgMsg('ocPayout', `✅ <b>OC payout sent</b>\n${esc(st.player||'?')} | ${opMoney(item.amount)} → ${esc(item.name)}`);
@@ -6765,24 +7082,8 @@ try { (function () {
             GM_setValue('cbLastWitnessMailId', maxId);
             console.log(`${APP_TAG}[WITNESS] Watermark set at mail ${maxId} — alerts start from the next one`);
           } else if (nId > Number(seenW || 0)) {
+            mailTodoAdd('wit', mailId, href, subject, sender, rowTxt);   // BEFORE the marker — see MAIL WAITING
             GM_setValue('cbLastWitnessMailId', nId);
-            let wBody = '';
-            try { wBody = await fetchMailBody(href) || ''; } catch(_){}
-            const wm = wBody.match(WITNESS_BODY_RE);
-            if (wm) {
-              const killer = wm[1].trim(), victim = wm[2].trim();
-              console.log(`${APP_TAG}[WITNESS] ${killer} killed ${victim} (mail ${mailId})`);
-              tgMsg('witness', `👁️ <b>WITNESSED A MURDER</b>\n${st.player||'?'} | ${fmtDate()}\n<b>${esc(killer)}</b> killed <b>${esc(victim)}</b>`);
-              try { discordWitness(mailId, killer, victim); } catch(e) { console.warn(APP_TAG, '[DC] witness', e); }
-            } else {
-              /* Body didn't parse. Still alert — knowing a murder happened in
-               * front of you matters even without the names — and log the body so
-               * the pattern can be corrected if the game rewords it. */
-              console.warn(`${APP_TAG}[WITNESS] mail ${mailId} matched the subject but not the body — subject: "${subject}" | body: ${wBody.substring(0,200)}`);
-              const preview = wBody ? `\n<pre>${esc(wBody.substring(0,300))}</pre>` : '';
-              tgMsg('witness', `👁️ <b>WITNESSED A MURDER</b>\n${st.player||'?'} | ${fmtDate()}\n${esc(subject)}${preview}`);
-              try { discordWitnessRaw(mailId, subject, wBody); } catch(e) { console.warn(APP_TAG, '[DC] witness raw', e); }
-            }
           }
         }
 
@@ -6792,7 +7093,7 @@ try { (function () {
          * burst of stale alerts - and here it would be worse than noise, because
          * it would retreat to the HQ and spend credits over a shot from last week.
          * Falls through, so the mail still reaches the normal new-mail alert. */
-        if (!staffOnly && cfg.shotAlertOn && SHOT_RE.test(rowTxt)) {
+        if (!staffOnly && (cfg.shotAlertOn || cfg.shotRetreatOn) && SHOT_RE.test(rowTxt)) {
           const seenS = GM_getValue('cbLastShotMailId', null);
           const nId = parseInt(mailId, 10) || 0;
           if (seenS === null) {
@@ -6804,42 +7105,8 @@ try { (function () {
             GM_setValue('cbLastShotMailId', maxId);
             console.log(`${APP_TAG}[SHOT] Watermark set at mail ${maxId} — alerts start from the next one`);
           } else if (nId > Number(seenS || 0)) {
+            mailTodoAdd('shot', mailId, href, subject, sender, rowTxt);   // BEFORE the marker — see MAIL WAITING
             GM_setValue('cbLastShotMailId', nId);
-            let sBody = '';
-            try { sBody = await fetchMailBody(href) || ''; } catch(_){}
-            const sm = sBody.match(SHOT_BODY_RE);
-            if (sm) {
-              const info = {
-                shooter:    sm[1].trim(),
-                rounds:     sm[2],
-                ammo:       sm[3].trim(),
-                survived:   /survived/i.test(sm[4]),
-                healthLost: parseInt(sm[5] || '0', 10) || 0
-              };
-              console.log(`${APP_TAG}[SHOT] ${info.shooter} fired ${info.rounds} ${info.ammo} — ` +
-                          `${info.survived ? 'survived' : 'DIED'}, -${info.healthLost}% (mail ${mailId})`);
-              tgMsg('shot', `💥 <b>SHOT AT</b>\n${st.player||'?'} | ${fmtDate()}\n` +
-                `<b>${esc(info.shooter)}</b> fired ${esc(info.rounds)} ${esc(info.ammo)}\n` +
-                `${info.survived ? 'Survived' : '<b>DIED</b>'} — lost ${info.healthLost}% health`);
-              try { discordShot(mailId, info); } catch(e) { console.warn(APP_TAG, '[DC] shot', e); }
-
-              /* Respond only when it actually cost health. A shot that missed
-               * needs no response, and spending credits on one would be a fine
-               * way to be drained by somebody firing blanks at you. */
-              if (info.healthLost > 0) {
-                try { await doShotRetreat(info); } catch(e) { console.warn(APP_TAG, '[SHOT] retreat', e); }
-              } else {
-                console.log(`${APP_TAG}[SHOT] no health lost — no retreat`);
-              }
-            } else {
-              /* Body didn't parse. Still alert — being shot matters even without
-               * the details — but deliberately do NOT retreat: the whole decision
-               * rests on how much health went, and acting on an unknown would
-               * spend credits on a guess. Log it so the pattern can be corrected. */
-              console.warn(`${APP_TAG}[SHOT] mail ${mailId} matched the subject but not the body — subject: "${subject}" | body: ${sBody.substring(0,200)}`);
-              const preview = sBody ? `\n<pre>${esc(sBody.substring(0,300))}</pre>` : '';
-              tgMsg('shot', `💥 <b>SHOT AT</b>\n${st.player||'?'} | ${fmtDate()}\n${esc(subject)}${preview}\n<i>Details unreadable — no automatic response</i>`);
-            }
           }
         }
 
@@ -6997,19 +7264,12 @@ try { (function () {
           }
           const nId = parseInt(mailId, 10) || 0;
           if (nId > lastNot) {
+            if (!isOlderThan(parseTmnDate(rowTxt), 5*60*1000)) mailTodoAdd('new', mailId, href, subject, sender, rowTxt);
             if (nId > (Number(GM_getValue('cbLastNotifiedId', 0)) || 0)) GM_setValue('cbLastNotifiedId', nId);
-            const ts = parseTmnDate(rowTxt);
-            if (isOlderThan(ts, 5*60*1000)) continue;
-            try {
-              const body = await fetchMailBody(href);
-              const preview = body ? `\n<pre>${esc(body.substring(0,300))}</pre>` : '';
-              tgMsg('newmail', `📬 <b>New Mail</b>\n${st.player||'?'} | From: ${esc(sender)}\n${esc(subject)}${preview}`);
-            } catch(_) {
-              tgMsg('newmail', `📬 <b>New Mail</b>\n${st.player||'?'} | From: ${esc(sender)}\n${esc(subject)}`);
-            }
           }
         }
       }
+      if (!staffOnly) await mailTodoRun();
     } catch(e) { console.warn(APP_TAG, 'Mail check err:', e); }
     finally { _mailBusy = false; }
   }
@@ -7144,7 +7404,126 @@ try { (function () {
     } catch(e) { console.warn(APP_TAG, '[INVITE] OC err:', e); return false; }
   }
 
+  /* === MAIL WAITING TO BE DEALT WITH (2000.366) ===
+   * Shot, witness and new-mail alerts raised their "already seen" marker first
+   * and THEN fetched the mail's body — and a page lives a few seconds, so when
+   * the page changed during that fetch the alert (and the retreat to the HQ)
+   * was gone for good. Same race as the 5× staff alert in 2000.350. Now the
+   * mail is written to this list in the same step as the marker, and stays on
+   * it until its body has been read AND the alert queued. If the body can't be
+   * read after a few goes, the alert goes out without it. */
+  const LS_MAIL_TODO = 'cbMailTodo';   // [{k:'shot'|'wit'|'new', id, href, subject, sender, ts, at, tries, last}]
+  let _todoBusy = false;
+  // The mail's real age: its Amsterdam wall clock, DST included. 0 = unreadable.
+  function mailRealTs(txt) {
+    const m = String(txt || '').match(/(\d{1,2})[-\/](\d{1,2})[-\/](\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+    if (!m) return 0;
+    try { return Number(amsterdamWallclockToTs(+m[3], +m[2], +m[1], +m[4], +m[5], +(m[6] || 0))) || 0; } catch(_) { return 0; }
+  }
+  function mailTodoAdd(k, id, href, subject, sender, rowTxt) {
+    const q = opJ(LS_MAIL_TODO, []);
+    if (q.some(x => x.k === k && x.id === String(id))) return;
+    q.push({ k, id: String(id), href, subject, sender, ts: mailRealTs(rowTxt), at: Date.now(), tries: 0, last: 0 });
+    opSet(LS_MAIL_TODO, q.slice(-40));
+  }
+  async function mailTodoRun() {
+    if (_todoBusy || isHalted() || !tabs.isMaster || !opJ(LS_MAIL_TODO, []).length) return;
+    _todoBusy = true;
+    try {
+      for (let g = 0; g < 12; g++) {
+        const q = opJ(LS_MAIL_TODO, []);
+        const it = q.find(x => Date.now() - (x.last || 0) >= 8000 * (x.tries || 0));
+        if (!it) break;
+        const max = it.k === 'new' ? 2 : 4;
+        let body = null;
+        if ((it.tries || 0) < max) {
+          it.tries = (it.tries || 0) + 1; it.last = Date.now(); opSet(LS_MAIL_TODO, q);
+          body = await fetchMailBody(it.href);
+          if (isHalted()) break;
+          if (!body && it.tries < max) continue;   // due again shortly
+        }
+        // Off the list and into the alert queue in one step — nothing awaited between.
+        const now = opJ(LS_MAIL_TODO, []);
+        const left = now.filter(x => !(x.k === it.k && x.id === it.id));
+        if (left.length === now.length) continue;   // another tab dealt with it
+        opSet(LS_MAIL_TODO, left);
+        try {
+          if (it.k === 'shot') { const info = shotMailAlert(it, body || ''); if (info) await doShotRetreat(info); }
+          else if (it.k === 'wit') witnessMailAlert(it, body || '');
+          else tgMsg('newmail', `📬 <b>New Mail</b>\n${st.player||'?'} | From: ${esc(it.sender)}\n${esc(it.subject)}${body ? `\n<pre>${esc(body.substring(0,300))}</pre>` : ''}`);
+        } catch(e) { console.warn(APP_TAG, '[MAIL] alert for mail', it.id, e); }
+      }
+    } finally { _todoBusy = false; }
+  }
+  function witnessMailAlert(it, wBody) {
+    const wm = wBody.match(WITNESS_BODY_RE);
+    if (wm) {
+      const killer = wm[1].trim(), victim = wm[2].trim();
+      console.log(`${APP_TAG}[WITNESS] ${killer} killed ${victim} (mail ${it.id})`);
+      tgMsg('witness', `👁️ <b>WITNESSED A MURDER</b>\n${st.player||'?'} | ${fmtDate()}\n<b>${esc(killer)}</b> killed <b>${esc(victim)}</b>`);
+      try { discordWitness(it.id, killer, victim); } catch(e) { console.warn(APP_TAG, '[DC] witness', e); }
+      return;
+    }
+    /* Body didn't parse. Still alert — knowing a murder happened in front of you
+     * matters even without the names — and log the body so the pattern can be
+     * corrected if the game rewords it. */
+    console.warn(`${APP_TAG}[WITNESS] mail ${it.id} matched the subject but not the body — subject: "${it.subject}" | body: ${wBody.substring(0,200)}`);
+    const preview = wBody ? `\n<pre>${esc(wBody.substring(0,300))}</pre>` : '';
+    tgMsg('witness', `👁️ <b>WITNESSED A MURDER</b>\n${st.player||'?'} | ${fmtDate()}\n${esc(it.subject)}${preview}`);
+    try { discordWitnessRaw(it.id, it.subject, wBody); } catch(e) { console.warn(APP_TAG, '[DC] witness raw', e); }
+  }
+  /* Alerts (if the alert switch is on) and returns the shot details when the
+   * retreat should run, else null. The retreat has its own switch — the alert
+   * switch used to turn it off as well. */
+  const SHOT_RETREAT_MAX_AGE = 20 * 60 * 1000;
+  function shotMailAlert(it, sBody) {
+    const sm = sBody.match(SHOT_BODY_RE);
+    if (!sm) {
+      /* Body didn't parse. Still alert, but deliberately do NOT retreat: the
+       * decision rests on how much health went, and acting on an unknown would
+       * spend credits on a guess. Logged so the pattern can be corrected. */
+      console.warn(`${APP_TAG}[SHOT] mail ${it.id} matched the subject but not the body — subject: "${it.subject}" | body: ${sBody.substring(0,200)}`);
+      const preview = sBody ? `\n<pre>${esc(sBody.substring(0,300))}</pre>` : '';
+      if (cfg.shotAlertOn) tgMsg('shot', `💥 <b>SHOT AT</b>\n${st.player||'?'} | ${fmtDate()}\n${esc(it.subject)}${preview}\n<i>Details unreadable — no automatic response</i>`);
+      return null;
+    }
+    const info = {
+      shooter:    sm[1].trim(),
+      rounds:     sm[2],
+      ammo:       sm[3].trim(),
+      survived:   /survived/i.test(sm[4]),
+      healthLost: parseInt(sm[5] || '0', 10) || 0
+    };
+    console.log(`${APP_TAG}[SHOT] ${info.shooter} fired ${info.rounds} ${info.ammo} — ` +
+                `${info.survived ? 'survived' : 'DIED'}, -${info.healthLost}% (mail ${it.id})`);
+    if (cfg.shotAlertOn) {
+      tgMsg('shot', `💥 <b>SHOT AT</b>\n${st.player||'?'} | ${fmtDate()}\n` +
+        `<b>${esc(info.shooter)}</b> fired ${esc(info.rounds)} ${esc(info.ammo)}\n` +
+        `${info.survived ? 'Survived' : '<b>DIED</b>'} — lost ${info.healthLost}% health`);
+      try { discordShot(it.id, info); } catch(e) { console.warn(APP_TAG, '[DC] shot', e); }
+    }
+    /* Respond only when it actually cost health: spending credits on a miss would
+     * be a fine way to be drained by somebody firing blanks at you. And only
+     * while it is news — retreating over an hours-old shot helps nobody. */
+    if (info.healthLost <= 0) { console.log(`${APP_TAG}[SHOT] no health lost — no retreat`); return null; }
+    if (it.ts && Date.now() - it.ts > SHOT_RETREAT_MAX_AGE) {
+      console.log(`${APP_TAG}[SHOT] that was ${Math.round((Date.now() - it.ts) / 60000)} min ago — no retreat`);
+      return null;
+    }
+    return info;
+  }
+
+  /* The last few bodies read on this page. One mail can be wanted twice (a shot
+   * or witness alert AND the plain new-mail alert) — one request, not two. */
+  const _bodyCache = new Map();
   async function fetchMailBody(href) {
+    const id = parseMailId(href);
+    if (id && _bodyCache.has(id)) return _bodyCache.get(id);
+    const b = await fetchMailBodyNow(href);
+    if (id && b) { _bodyCache.set(id, b); if (_bodyCache.size > 10) _bodyCache.delete(_bodyCache.keys().next().value); }
+    return b;
+  }
+  async function fetchMailBodyNow(href) {
     try {
       const url = toAuthUrl(href);
       const r = await gmGet(url);
@@ -8889,6 +9268,7 @@ try { (function () {
      * relying on every caller having been gated. */
     if (isHalted()) { dlog(APP_TAG, '[HALT] Navigation refused:', url); return true; }
     if (st.inJail && !url.includes('jail.aspx')) { setStatus('Blocked — in jail'); return true; }
+    if (_jbPageErr || _netDown) return true;   // server error page / no connection — nothing to go to (2000.366)
     if (_navigating) return true; // already navigating — don't stack redirects
     _navigating = true;
     try { localStorage.setItem('cbDiagLastNav', JSON.stringify({ t: Date.now(), u: String(url).replace(/[?&]_?=?\d{10,}/g, '').slice(0, 120) })); } catch(_){}
@@ -9991,10 +10371,12 @@ try { (function () {
       return;
     }
     if (!cooldownElapsed('jail', st.lastJail, cfg.jailInt)) return;
-    // Still on the very page that showed the failure (it loaded before the
-    // failure was recorded) → its list is a minute old; load a fresh one.
+    /* Still on the page that showed the failure → only load a fresh one when its
+     * list has gone old. It was reloaded after EVERY failed bust, which made
+     * sense while the rest was a minute long; the rest is about 3 seconds since
+     * 2000.360, and the page in front of us is that bust's own result (2000.366). */
     const failAt = Number(GM_getValue('cbJailFailAt', 0)) || 0;
-    const pageStale = failAt > 0 && (performance.timeOrigin || 0) < failAt;
+    const pageStale = failAt > 0 && (performance.timeOrigin || 0) < failAt && now - (performance.timeOrigin || 0) > 30000;
     if (curPage() !== 'jail' || pageStale) {
       if (pageStale) GM_setValue('cbJailFailAt', 0);
       safeNav('/authenticated/jail.aspx?'+Date.now()); return;
@@ -11538,7 +11920,7 @@ try { (function () {
 
   function getCreateOCState() { return localStorage.getItem(LS_OC_ST)||'idle'; }
   function getCreateOCStep() { return parseInt(localStorage.getItem(LS_OC_STEP)||'0',10); }
-  function resetCreateOC() { localStorage.setItem(LS_OC_ST,'idle'); localStorage.setItem(LS_OC_STEP,'0'); localStorage.removeItem(LS_OC_NEXT); localStorage.removeItem(LS_OC_POLL); }
+  function resetCreateOC() { ['cbOcSeatTold','cbOcSetupAt','cbOcSeatTries','cbOcAdsPick','cbOcSeatWho'].forEach(k => localStorage.removeItem(k)); localStorage.setItem(LS_OC_ST,'idle'); localStorage.setItem(LS_OC_STEP,'0'); localStorage.removeItem(LS_OC_NEXT); localStorage.removeItem(LS_OC_POLL); }
 
   function parseSchedTime(s) { if(!s||!s.trim()) return 0; const d = new Date(s.trim()); return isNaN(d.getTime())?0:d.getTime(); }
   function isSchedReady() { const ms = parseSchedTime(st.ocSched); return ms === 0 || Date.now() >= ms; }
@@ -11550,10 +11932,12 @@ try { (function () {
     if (retry && Date.now() < retry) return;
     if (!getHot()) { fetchHot(); return; }
     if (!isInHot()) { tgOnce('oc_skip_city', 3600, `⚠️ <b>OC Skip</b>\n${st.player||'?'} | Not in hot city (${getCurCity()} vs ${getHot()})`); return; }
-    if (!st.ocTrans.trim() || !st.ocWeapon.trim() || !st.ocExplo.trim()) { tgOnce('oc_no_team', 3600, `⚠️ <b>OC</b> — team not set`); return; }
+    if (!cfg.ocAdsSeats && (!st.ocTrans.trim() || !st.ocWeapon.trim() || !st.ocExplo.trim())) { tgOnce('oc_no_team', 3600, `⚠️ <b>OC</b> — team not set`); return; }
     localStorage.removeItem('cbTgOnce_oc_skip_city');
     localStorage.removeItem('cbTgOnce_oc_no_team');
-    tgMsg('ocCreate', `🏢 <b>OC Setup</b>\n${st.player||'?'} | ${getCurCity()}\nTeam: ${st.ocTrans}, ${st.ocWeapon}, ${st.ocExplo}`);
+    tgMsg('ocCreate', `🏢 <b>OC Setup</b>\n${st.player||'?'} | ${getCurCity()}\nTeam: ${[st.ocTrans, st.ocWeapon, st.ocExplo].map(n => esc(n.trim() || '(from the OC ads board)')).join(', ')}`);
+    resetCreateOC();
+    localStorage.setItem('cbOcSetupAt', String(Date.now()));
     localStorage.setItem(LS_OC_ST, 'setup'); localStorage.setItem(LS_OC_STEP, '0'); localStorage.setItem(LS_OC_NEXT, String(Date.now()));
     const onOc = /\/authenticated\/organizedcrime\.aspx/i.test(location.pathname) && !/p=dtm/i.test(location.search);
     if (onOc) setTimeout(() => handleCreateOC(), 600);
@@ -11563,6 +11947,174 @@ try { (function () {
   function formSubmit(btn) {
     try { const f = btn.form||document.forms[0]; if(f) { const prev=f.querySelector('input[data-jb-sub]'); if(prev)prev.remove(); const h=document.createElement('input'); h.type='hidden'; h.name=btn.name; h.value=btn.value||''; h.setAttribute('data-jb-sub','1'); f.appendChild(h); f.submit(); return true; } } catch(_){}
     btn.click(); return true;
+  }
+
+  /* === OC SEATS (2000.366, from 4.20.324) ===
+   * While the team is filling up, the OC page lists each seat with its status in
+   * the last column; one that reads "Open" (never invited, declined, or kicked)
+   * is offered again: the name you typed for that role, up to 3 times at least
+   * 3 minutes apart, then — with "Fill seats from the OC ads board" on —
+   * somebody advertising on ocads.aspx who is online. That switch also lets you
+   * leave a name blank. The board only lists people in your city.
+   *
+   * The wait itself is one background read of the OC page about every 2 minutes
+   * instead of opening it (and then the crimes page) every minute; the page is
+   * opened only when there is something to press. */
+  const OC_ROLES = [['Transporter', /transporter/i, 'ocTrans'], ['WeaponMaster', /weapon\s*master/i, 'ocWeapon'], ['ExplosiveExpert', /explosive\s*expert/i, 'ocExplo']];
+  const OC_SETUP_MAX_MS = 15 * 60000, OC_POLL_MAX_MS = 2 * 3600000;
+  function ocPollGap() { return 110000 + Math.floor(Math.random() * 40000); }
+  function ocSeats(doc) {
+    const open = [], names = new Set();
+    for (const row of doc.querySelectorAll('tr')) {
+      if (row.querySelector('table,th')) continue;
+      const cells = row.querySelectorAll('td');
+      if (cells.length < 2) continue;
+      const txt = row.textContent || '';
+      const role = OC_ROLES.find(r => r[1].test(txt));
+      if (!role || /commander/i.test(txt)) continue;
+      const a = row.querySelector('a[href*="profile.aspx"]');
+      if (a && a.textContent.trim()) names.add(normName(a.textContent));
+      if (/\bopen\b/i.test(cells[cells.length - 1].textContent || '') && !open.includes(role[0])) open.push(role[0]);
+    }
+    return { open, names };
+  }
+  function ocSeatNote(role, name) {
+    const T = opJ('cbOcSeatTries', {}), r = T[role] || (T[role] = { n: 0, last: 0, names: [] });
+    r.n++; r.last = Date.now(); r.names.push(normName(name)); opSet('cbOcSeatTries', T);
+    const who = opJ('cbOcSeatWho', {}); who[role] = name; opSet('cbOcSeatWho', who);
+  }
+  // Who to ask for this seat right now: { name, from } or null.
+  function ocSeatCandidate(role, seated) {
+    const T = opJ('cbOcSeatTries', {}), r = T[role] || { n: 0, last: 0, names: [] };
+    const key = OC_ROLES.find(x => x[0] === role)[2];
+    const mine = String(st[key] || '').trim();
+    if (mine && cfg.ocReinvite && r.names.filter(n => n === normName(mine)).length < 3) {
+      return Date.now() - r.last >= 180000 && !seated.has(normName(mine)) ? { name: mine, from: 'your team' } : null;
+    }
+    if (!cfg.ocAdsSeats || (mine && !cfg.ocReinvite) || r.n >= 12) return null;
+    const p = opJ('cbOcAdsPick', {})[role];
+    return p && Date.now() - p.at < 5 * 60000 && !r.names.includes(normName(p.name)) && !seated.has(normName(p.name))
+      ? { name: p.name, from: 'the OC ads board' } : null;
+  }
+  async function ocAdsPick(roles, seated) {
+    if (Date.now() - (parseInt(localStorage.getItem('cbOcAdsAt') || '0', 10) || 0) < 110000) return;
+    localStorage.setItem('cbOcAdsAt', String(Date.now()));
+    const r = await fetch(OCADS_PATH + '?_=' + Date.now(), { credentials: 'same-origin', cache: 'no-store' });
+    if (!r.ok) return;
+    const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+    if (isLoginDoc(doc)) return;
+    const table = doc.getElementById('ctl00_main_gvRevOc');
+    if (!table) { console.warn(APP_TAG, '[OC] #ctl00_main_gvRevOc is not on the ads page — nobody to pick from'); return; }
+    let online = null;
+    try { online = (await getPlayers(false, 120000)).players; } catch(_) {}
+    const bl = (st.blNames || []).map(normName), wl = (st.wlNames || []).map(normName).filter(Boolean);
+    const T = opJ('cbOcSeatTries', {}), tried = Object.values(T).flatMap(x => x.names || []);
+    const me = normName(st.player), out = [];
+    for (const row of table.querySelectorAll('tr')) {
+      const a = row.querySelector('a[href*="profile.aspx"]');
+      if (!a) continue;
+      const name = a.textContent.trim().replace(/\s+/g, ' '), k = normName(name);
+      if (!k || k === me || seated.has(k) || tried.includes(k) || bl.includes(k) || out.some(o => o.k === k)) continue;
+      if (st.whitelist && wl.length && !wl.includes(k)) continue;
+      const css = (a.getAttribute('style') || '').replace(/\s+/g, '').toLowerCase();
+      const on = css.includes('rgb(0,165,80)') || !!(online && online.has(k));
+      if (online && online.size && !on) continue;
+      const safe = css.includes('rgb(68,102,255)') || css.includes('#4466ff') || (sgSafe || []).concat(sgAllied || []).some(n => normName(n) === k);
+      out.push({ k, name, on, safe, rank: RANKS.findIndex(x => x[0].toLowerCase() === (row.cells[1] ? row.cells[1].textContent : '').trim().toLowerCase()) });
+    }
+    out.sort((a, b) => (b.safe - a.safe) || (b.on - a.on) || (b.rank - a.rank));
+    const pick = {};
+    roles.forEach((role, i) => { if (out[i]) pick[role] = { name: out[i].name, at: Date.now() }; });
+    opSet('cbOcAdsPick', pick);
+    console.log(`${APP_TAG}[OC] Ads board: ${out.length} usable for ${roles.join(', ')}${out.length ? ' — ' + Object.values(pick).map(p => p.name).join(', ') : ''}`);
+  }
+  // The first open seat we can offer to somebody: { role, name, from } or null.
+  async function ocSeatReady(doc) {
+    const s = ocSeats(doc);
+    if (!s.open.length) return null;
+    const first = () => { for (const role of s.open) { const c = ocSeatCandidate(role, s.names); if (c) return { role, ...c }; } return null; };
+    let c = first();
+    if (c) return c;
+    const T = opJ('cbOcSeatTries', {});
+    const used = role => {   // the typed name has had its goes, or there is none
+      const mine = String(st[OC_ROLES.find(x => x[0] === role)[2]] || '').trim();
+      return !mine || (cfg.ocReinvite && ((T[role] || {}).names || []).filter(n => n === normName(mine)).length >= 3);
+    };
+    const need = s.open.filter(used);
+    if (need.length && cfg.ocAdsSeats) {
+      try { await ocAdsPick(need, s.names); } catch(e) { console.warn(APP_TAG, '[OC] ads board', e && e.message || e); }
+      c = first();
+    } else if (need.length) {
+      const k = need.join(',');
+      if (localStorage.getItem('cbOcSeatTold') !== k) {
+        localStorage.setItem('cbOcSeatTold', k);
+        tgMsg('ocCreate', `🏢 <b>OC seat still open</b>\n${esc(st.player||'?')} | ${need.join(', ')} — invited 3 times without an answer. Invite somebody by hand.`);
+      }
+    }
+    return c;
+  }
+  // Background look while polling. true = open the OC page, there is something to press.
+  async function ocPollPeek() {
+    localStorage.setItem(LS_OC_NEXT, String(Date.now() + ocPollGap()));   // first: a failure costs one cycle
+    const ac = new AbortController(), t = setTimeout(() => ac.abort(), 15000);
+    try {
+      const r = await fetch(OC_PATH + '?_=' + Date.now(), { credentials: 'same-origin', cache: 'no-store', signal: ac.signal });
+      if (!r.ok) return false;
+      const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+      if (respIsLogin(r.url) || docIsLoginForm(doc)) { noteSessionLost('OC wait'); return false; }
+      const b = doc.getElementById('ctl00_main_btnCommitOC');
+      const go = !!(b && !b.disabled) || ocPageCancelled(doc) || !!(await ocSeatReady(doc));
+      if (go) localStorage.setItem(LS_OC_NEXT, String(Date.now()));
+      return go;
+    } catch(e) { dlog(APP_TAG, '[OC] background look failed', e && e.message || e); return false; }
+    finally { clearTimeout(t); }
+  }
+  function ocPageCancelled(doc) {
+    const has = id => !!doc.getElementById(id);
+    const start = ['Casino', 'Armoury', 'Bank'].some(k => doc.getElementById('ctl00_main_btnStartOCRob' + k)?.disabled === false);
+    return start && !has('ctl00_main_txtinvitename') && !has('ctl00_main_btnCommitOC') && !has('ctl00_main_btnBuySecurity');
+  }
+  /* An OC that is getting nowhere is given up (2000.366). Neither stage had an
+   * end: a team that never filled kept opening the page every minute for ever.
+   * true = it was given up. */
+  function ocCreateLimits() {
+    const s = getCreateOCState(), now = Date.now();
+    if (s === 'idle') return false;
+    const K = s === 'polling' ? LS_OC_POLL : 'cbOcSetupAt';
+    const at = parseInt(localStorage.getItem(K) || '0', 10) || 0;
+    if (!at) { localStorage.setItem(K, String(now)); return false; }
+    if (now - at < (s === 'polling' ? OC_POLL_MAX_MS : OC_SETUP_MAX_MS)) return false;
+    resetCreateOC();
+    if (s === 'polling') {
+      st.createOC = false; saveSt(); repaintRibbon();
+      console.warn(`${APP_TAG}[CreateOC] No commit after 2h — Create OC switched off`);
+      tgMsg('ocCreate', `🛑 <b>OC given up</b>\n${esc(st.player||'?')} | the team was not ready after 2 hours. Create OC is OFF — the OC is still open in the game, check it by hand.`);
+    } else {
+      localStorage.setItem(LS_OC_RETRY, String(now + 30 * 60000));
+      console.warn(`${APP_TAG}[CreateOC] Setup stuck for 15 min — trying again in 30 min`);
+      tgMsg('ocCreate', `⚠️ <b>OC setup stuck</b>\n${esc(st.player||'?')} | not set up after 15 min — trying again in 30 min`);
+    }
+    return true;
+  }
+  // Fill in and press Invite. false = the form is not on this page.
+  async function ocInvite(member, role) {
+    const nameIn = document.getElementById('ctl00_main_txtinvitename') ||
+                   document.getElementById('ctl00_main_tbParticipant') ||
+                   document.querySelector('input[id*="invitename"],input[id*="Participant"]');
+    const roleIn = document.getElementById('ctl00_main_roleslist');
+    const invBtn = document.getElementById('ctl00_main_btninvite') ||
+                   document.getElementById('ctl00_main_btnInvite') ||
+                   [...document.querySelectorAll('input[type="submit"],button')].find(b => /invite/i.test((b.value||b.textContent||'').trim()));
+    if (!nameIn || !roleIn || !invBtn) return false;
+    nameIn.value = ''; await wait(rndDelay(DLY.normal));
+    nameIn.value = member;
+    try { nameIn.dispatchEvent(new Event('input', {bubbles:true})); nameIn.dispatchEvent(new Event('change', {bubbles:true})); } catch(_){}
+    await wait(rndDelay(DLY.normal));
+    roleIn.value = role;
+    try { roleIn.dispatchEvent(new Event('change', {bubbles:true})); } catch(_){}
+    await wait(rndDelay(DLY.normal));
+    ocSeatNote(role, member);   // before the click — it reloads the page
+    return invBtn;
   }
 
   async function handleCreateOC() {
@@ -11582,6 +12134,8 @@ try { (function () {
         const commitBtn = document.getElementById('ctl00_main_btnCommitOC');
         if (commitBtn && !commitBtn.disabled) {
           await wait(rndDelay(DLY.normal));
+          { const who = opJ('cbOcSeatWho', {});   // for the team check when the OC mail comes (2000.366)
+            opSet(LS_OC_TEAM_SENT, { tp: who.Transporter || '', wm: who.WeaponMaster || '', ee: who.ExplosiveExpert || '', at: Date.now() }); }
           snapshotXP('oc');   // nothing tagged OC before 242, so every OC gain landed in "other"
           formSubmit(commitBtn);
           const mode = st.ocRepeat||'once';
@@ -11597,7 +12151,18 @@ try { (function () {
           saveSt();
           return true;
         }
-        localStorage.setItem(LS_OC_NEXT, String(Date.now()+60000));
+        if (ocPageCancelled(document)) { tgMsg('ocCreate', `⚠️ <b>OC Cancelled</b>\n${st.player||'?'}`); resetCreateOC(); return false; }
+        const seat = await ocSeatReady(document);   // an open seat we can offer to somebody (2000.366)
+        if (seat) {
+          const btn = await ocInvite(seat.name, seat.role);
+          if (btn) {
+            console.log(`${APP_TAG}[OC] Open seat ${seat.role} — inviting ${seat.name} (${seat.from})`);
+            tgMsg('ocCreate', `🏢 <b>OC seat open</b>\n${esc(st.player||'?')} | invited ${esc(seat.name)} as ${seat.role} (${seat.from})`);
+            localStorage.setItem(LS_OC_NEXT, String(Date.now()+10000));
+            btn.click(); return true;
+          }
+        }
+        localStorage.setItem(LS_OC_NEXT, String(Date.now()+ocPollGap()));
         window.location.href = '/authenticated/crimes.aspx?'+Date.now();
         return true;
       }
@@ -11618,7 +12183,17 @@ try { (function () {
         let preferred;
         if (pref==='casino') preferred=[casino,armoury,bank]; else if(pref==='armoury') preferred=[armoury,casino,bank]; else preferred=[bank,casino,armoury];
         const btn = preferred.find(b=>b&&!b.disabled);
-        if (!btn) { localStorage.setItem(LS_OC_NEXT, String(Date.now()+5000)); return false; }
+        if (!btn) {
+          // Already started (by hand, or an earlier attempt) → carry on with it.
+          if (document.getElementById('ctl00_main_txtinvitename') || document.getElementById('ctl00_main_btnCommitOC')) {
+            console.log(`${APP_TAG}[CreateOC] An OC is already open — carrying on with it`);
+            localStorage.setItem(LS_OC_ST,'polling'); localStorage.setItem(LS_OC_STEP,'5');
+            localStorage.setItem(LS_OC_POLL, String(Date.now())); localStorage.setItem(LS_OC_NEXT, String(Date.now()));
+            return true;
+          }
+          // Was 5s: the loop left for crimes and came straight back, over and over.
+          localStorage.setItem(LS_OC_NEXT, String(Date.now()+90000)); return false;
+        }
         await wait(rndDelay(DLY.normal));
         localStorage.setItem(LS_OC_ST,'setup'); localStorage.setItem(LS_OC_STEP,'1'); localStorage.setItem(LS_OC_NEXT, String(Date.now()+10000));
         formSubmit(btn); return true;
@@ -11629,22 +12204,14 @@ try { (function () {
         const roles = ['Transporter','WeaponMaster','ExplosiveExpert'];
         const member = names[step-1];
         const role = roles[step-1];
-        if (!member) { resetCreateOC(); return false; }
-        const nameIn = document.getElementById('ctl00_main_txtinvitename') ||
-                       document.getElementById('ctl00_main_tbParticipant') ||
-                       document.querySelector('input[id*="invitename"],input[id*="Participant"]');
-        const roleIn = document.getElementById('ctl00_main_roleslist');
-        const invBtn = document.getElementById('ctl00_main_btninvite') ||
-                       document.getElementById('ctl00_main_btnInvite') ||
-                       [...document.querySelectorAll('input[type="submit"],button')].find(b => /invite/i.test((b.value||b.textContent||'').trim()));
-        if (!nameIn||!roleIn||!invBtn) { localStorage.setItem(LS_OC_NEXT, String(Date.now()+5000)); return true; }
-        nameIn.value = ''; await wait(rndDelay(DLY.normal));
-        nameIn.value = member;
-        try { nameIn.dispatchEvent(new Event('input', {bubbles:true})); nameIn.dispatchEvent(new Event('change', {bubbles:true})); } catch(_){}
-        await wait(rndDelay(DLY.normal));
-        roleIn.value = role;
-        try { roleIn.dispatchEvent(new Event('change', {bubbles:true})); } catch(_){}
-        await wait(rndDelay(DLY.normal));
+        if (!member) {
+          if (!cfg.ocAdsSeats) { resetCreateOC(); return false; }
+          // Left blank for the ads board: filled as an open seat once we are waiting.
+          localStorage.setItem(LS_OC_STEP, String(step+1)); localStorage.setItem(LS_OC_NEXT, String(Date.now()));
+          return true;
+        }
+        const invBtn = await ocInvite(member, role);
+        if (!invBtn) { localStorage.setItem(LS_OC_NEXT, String(Date.now()+5000)); return true; }
         tgMsg('ocCreate', `🏢 <b>OC ${step+1}/5</b>\n${st.player||'?'} | Invited ${member} as ${role}`);
         localStorage.setItem(LS_OC_STEP, String(step+1));
         localStorage.setItem(LS_OC_NEXT, String(Date.now()+(step===3?60000:10000)));
@@ -12013,7 +12580,7 @@ try { (function () {
             tog('jb-r-jail',   '⛓️ Jail',   { on: st.jail }) +
             tog('jb-r-health', '💊 Health', { on: st.health, title: 'Keep health topped up to the target in Settings → Assets.' }) +
             tog('jb-r-garage', '🏪 Garage', { on: st.garage, title: 'Sell, crush and repair stolen cars on a timer — per-car rules in Settings → Assets.' }) +
-            tog('jb-crusher',  '♻️ Crusher', { title: 'Send crushable cars to your crusher instead of selling them. Greyed out if you do not own one.' })
+            tog('jb-crusher',  '♻️ Crusher', { cfg: 'jb-crusher-link', cfgTitle: 'What is in the crusher now', title: 'Send crushable cars to your crusher instead of selling them. Greyed out if you do not own one.' })
           )}
 
           ${grp('ocdtm', 'OC &amp; DTM',
@@ -12525,6 +13092,12 @@ try { (function () {
               <input class="jb-input" id="jb-login-pass" type="password" autocomplete="off" value="${esc(LOGIN.pass)}">
             </div>
             <label class="jb-switch jb-mb"><input type="checkbox" id="jb-auto-submit" ${LOGIN.autoSubmit?'checked':''}> Auto-submit</label>
+            <div class="jb-row jb-mb" title="Waits a random time in this range before logging back in by itself. The wait is shown on the login page with a Log in now button; logging in by hand always works. Nothing runs and no alerts are read while you are logged out.">
+              <label class="jb-label" style="white-space:nowrap">Wait before auto-login:</label>
+              <select class="jb-input" id="jb-login-delay" style="flex:1">
+                ${[['', 'Off'], ['6-10', '6–10 min'], ['10-20', '10–20 min'], ['20-30', '20–30 min'], ['30-45', '30–45 min'], ['45-60', '45–60 min']].map(([v, l]) => `<option value="${v}" ${String(GM_getValue('cbLoginDelay', '') || '') === v ? 'selected' : ''}>${l}</option>`).join('')}
+              </select>
+            </div>
             <label class="jb-switch jb-mb" title="9 visits to the login page in 10 minutes stops auto-login and alerts you (every 3rd visit first goes round via the home page). Logging in by hand, or Clear on the login page, starts it again."><input type="checkbox" id="jb-login-loopguard" ${GM_getValue('cbLoginLoopGuard', true)?'checked':''}> 🔁 Login loop guard</label>
             <div class="jb-mb">
               <label class="jb-label">CapSolver key (optional — auto-solves captcha; blank = manual)</label>
@@ -12564,6 +13137,13 @@ try { (function () {
               <span class="jb-sub">10–1800 · default 300</span>
             </div>
             <div class="jb-sub jb-mb" style="color:var(--jb-text-ter);font-size:9px">Every action inside one gap shares a single reading and is credited to whichever fired last (shown as <b>⊕</b> in the charts). Reading more often is what makes per-action XP accurate. This was 60–180s until 2000.245 — <b>slower than the game's own page</b>, which cost accuracy for camouflage it never actually bought. ±25% jitter is applied so it isn't a metronome.</div>
+            <label class="jb-switch jb-mb" title="When your own internet drops, hold everything until the game answers again, so the tab is not left on the browser's no-connection page. Sends nothing while the connection works."><input type="checkbox" id="jb-net-guard" ${GM_getValue('cbNetGuardOn', false)?'checked':''}> 📡 Hold when the connection drops</label>
+            <label class="jb-switch jb-mb" title="Notices from the exact XP readings that an action has stopped earning XP for today: at least 15 tries over at least 15 minutes with no gain. Most reliable with 'XP per action' on."><input type="checkbox" id="jb-xpcap-learn" ${cfg.xpCapLearn?'checked':''}> 📉 Notice when an action's XP is finished for the day</label>
+            <div style="margin-left:14px">
+              <label class="jb-switch jb-mb" title="Jail is by far the most requests Jarvis makes, and once it stops paying XP they earn nothing. It comes back on at game midnight. Left on while your mission still needs busts."><input type="checkbox" id="jb-xpcap-jail" ${cfg.xpCapJail?'checked':''}> …then rest jail until game midnight</label>
+              <label class="jb-switch jb-mb" title="They still earn cash without XP, so this is off unless you only play for XP."><input type="checkbox" id="jb-xpcap-acts" ${cfg.xpCapActs?'checked':''}> …and crime, GTA and booze too</label>
+              <div class="jb-sub jb-mb" id="jb-xpcap-now">${esc(xpCapText())}</div>
+            </div>
             <label class="jb-switch jb-mb"><input type="checkbox" id="jb-noxp-on" ${cfg.noXpLimiterOn?'checked':''}> 📉 No-XP daily limiter</label>
             <div class="jb-row jb-mb">
               <label class="jb-label">No-XP streak limit:</label>
@@ -12611,6 +13191,7 @@ try { (function () {
               <button class="jb-btn jb-btn-outline" id="jb-diag-copy" title="Copies what Jarvis has been doing — recent errors, status changes, when the loop last ran, and what led up to each arrival at the login page. Nothing is sent anywhere; paste it to whoever is helping you.">📋 Copy diagnostics</button>
             </div>
             <div class="jb-sub" id="jb-diag-errs">${diagErrSummary()}</div>
+            <div class="jb-sub jb-mb" title="Every request this browser makes to the game on this account: page loads and background requests (bg). Pictures and styles are not counted.">📶 Requests to the game: <span id="jb-hits">${esc(jbHitText())}</span> <button class="jb-btn jb-btn-outline" id="jb-hits-refresh" style="padding:1px 6px;font-size:9px">Refresh</button></div>
             </div>
           </div>
         </div>
@@ -12712,6 +13293,9 @@ try { (function () {
               <label class="jb-label">Explosive Expert</label>
               <input class="jb-input" id="jb-oc-explo" value="${esc(st.ocExplo)}" placeholder="Username">
             </div>
+            <label class="jb-switch jb-mb" title="While the team is filling up, a seat that is open again (declined, or the invite ran out) is offered to the same person, up to 3 times at least 3 minutes apart."><input type="checkbox" id="jb-oc-reinvite" ${cfg.ocReinvite?'checked':''}> 🔁 Re-invite when a seat comes open again</label>
+            <label class="jb-switch jb-mb" title="An open seat with no name above (or whose person has not answered 3 invites) is offered to somebody advertising on the OC ads board (ocads.aspx) who is online: your SG safe/allied names first, then the highest rank. Your blacklist always applies; the whitelist too when it is on. With this on, names above can be left blank."><input type="checkbox" id="jb-oc-adsseats" ${cfg.ocAdsSeats?'checked':''}> 📋 Fill open seats from the OC ads board</label>
+            <label class="jb-switch jb-mb" title="The game's mail after the OC names who sat in each seat. Alerts you when that is not who you invited."><input type="checkbox" id="jb-oc-teamcheck" ${cfg.ocTeamCheck?'checked':''}> 👥 Tell me if the team was not who I invited</label>
             <hr class="jb-sep">
             <label class="jb-switch jb-mb" title="When the game's OC notification mail names YOU as the leader, send each of the TP, WM and EE named in it the share below, from the money page. Never sent twice: a payment that can't be confirmed stops and tells you."><input type="checkbox" id="jb-ocpay-on" ${cfg.ocPayoutOn?'checked':''}> 💰 Pay the team after my OC</label>
             <div class="jb-row jb-mb"><label class="jb-label">Each gets</label><input class="jb-input jb-input-sm" type="number" id="jb-ocpay-pct" value="${cfg.ocPayoutPct}" min="1" max="33"><span class="jb-sub">% of the total</span></div>
@@ -12777,9 +13361,20 @@ try { (function () {
             </div>
             <div class="jb-sub jb-mb" style="color:var(--jb-text-ter);font-size:9px">A random 0–60s is added to the first timer so the drop isn't a predictable round number. The seat is re-checked live immediately before any kick — the kick removes whoever is seated at that instant, not who was seated when the page loaded. Gives up after 3 re-invites.</div>
 
+            <div class="jb-sub jb-mb" title="The game refused a DTM with them because they are on your IP address. They are never invited again.">Same IP, never invited: <span id="jb-sameip-list">${esc(dtmSameIp().join(', ') || 'nobody')}</span> <button class="jb-btn jb-btn-outline" id="jb-sameip-clear" style="padding:1px 6px;font-size:9px">Clear</button></div>
             <hr class="jb-sep">
             <div class="jb-sub jb-mb">State: <span id="jb-dtm-state">${getCreateDtmState()} (step ${getCreateDtmStep()})</span></div>
             <button class="jb-btn jb-btn-danger" id="jb-dtm-reset" style="width:100%">Reset DTM Creation</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="jb-modal" id="jb-crusher-modal">
+        <div class="jb-modal-content" style="width:320px">
+          <div class="jb-modal-head"><span>♻️ Crusher</span><button class="jb-hbtn" id="jb-crusher-close">✕</button></div>
+          <div class="jb-modal-body">
+            <div id="jb-crusher-body" class="jb-mb"></div>
+            <button class="jb-btn jb-btn-outline" id="jb-crusher-refresh">Refresh</button>
           </div>
         </div>
       </div>
@@ -12789,6 +13384,7 @@ try { (function () {
           <div class="jb-modal-head"><span>🎯 Missions</span><button class="jb-hbtn" id="jb-mission-close">✕</button></div>
           <div class="jb-modal-body">
             <label class="jb-switch jb-mb" title="When a new mission is available, start it — clicks Start on the missions page, otherwise posts it in the background. At most once a minute."><input type="checkbox" id="jb-mission-auto" ${cfg.missionAutoStart?'checked':''}> ▶️ Auto-start missions</label>
+            <label class="jb-switch jb-mb" title="When every task is done the missions page shows a Claim reward button. The reward is only paid, and the next mission only becomes available, once it is pressed."><input type="checkbox" id="jb-mission-claim" ${cfg.missionClaim?'checked':''}> 🎁 Claim the reward when it is done</label>
             <label class="jb-switch jb-mb" title="When the next unfinished task names a city, Auto Travel flies there instead of the hot city (jet only, as always). A DTM task from a city holds Create DTM until you are there. Needs Auto Travel on. While a mission keeps you away from the hot city, Create OC and the OC/DTM lists wait."><input type="checkbox" id="jb-mission-travel" ${cfg.missionTravel?'checked':''}> ✈️ Travel to the mission city</label>
             <div class="jb-sub jb-mb" style="color:var(--jb-text-ter);font-size:9px">Mission travel only acts when <b>Auto Travel</b> is on. Read about every 15 minutes, and straight away while you are on the missions page.</div>
             <div class="jb-row jb-mb">
@@ -13739,7 +14335,7 @@ try { (function () {
     _shadow.querySelector('#jb-target-hp').addEventListener('change', e => { cfg.targetHealth = Math.max(10,Math.min(100,parseInt(e.target.value,10)||100)); e.target.value = cfg.targetHealth; GM_setValue('cbTargetHealth',cfg.targetHealth); });
     _shadow.querySelector('#jb-garage-pages').addEventListener('change', e => { const n = Math.max(1,Math.min(20,parseInt(e.target.value,10)||4)); e.target.value = n; cfg.garageMaxPages = n; GM_setValue('cbGarageMaxPages', n); });
     _shadow.querySelector('#jb-garage-sellnight').addEventListener('change', e => { cfg.garageSellNight = e.target.checked; GM_setValue('cbGarageSellNight', cfg.garageSellNight); });
-    _shadow.querySelector('#jb-garage-int').addEventListener('change', e => { const m = Math.max(1,Math.min(120,parseInt(e.target.value,10)||5)); e.target.value = m; cfg.garageInt = m*60; GM_setValue('cbGarageInt',cfg.garageInt); });
+    _shadow.querySelector('#jb-garage-int').addEventListener('change', e => { const m = Math.max(1,Math.min(120,parseInt(e.target.value,10)||30)); e.target.value = m; cfg.garageInt = m*60; GM_setValue('cbGarageInt',cfg.garageInt); });
 
     _shadow.querySelector('#jb-crush-reset').addEventListener('click', () => {
       st.crusherOwned = null; saveSt(); localStorage.removeItem(LS_CRUSH_LOOP);
@@ -14438,6 +15034,20 @@ try { (function () {
       q('#jb-mission-auto')?.addEventListener('change', e => {
         cfg.missionAutoStart = e.target.checked; GM_setValue('cbMissionAutoStart', cfg.missionAutoStart); paintMission();
       });
+      q('#jb-mission-claim')?.addEventListener('change', e => {
+        cfg.missionClaim = e.target.checked; GM_setValue('cbMissionClaim', cfg.missionClaim);
+      });
+      q('#jb-crusher-link')?.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); openModal2('#jb-crusher-modal'); crusherShow(false); });
+      q('#jb-crusher-close')?.addEventListener('click', () => closeModal2('#jb-crusher-modal'));
+      q('#jb-crusher-refresh')?.addEventListener('click', () => crusherShow(true));
+      // 2000.366 switches: [id, setting, storage key]
+      [['#jb-oc-reinvite', 'ocReinvite', 'cbOcReinvite'], ['#jb-oc-adsseats', 'ocAdsSeats', 'cbOcAdsSeats'], ['#jb-oc-teamcheck', 'ocTeamCheck', 'cbOcTeamCheck'],
+       ['#jb-xpcap-learn', 'xpCapLearn', 'cbXpCapLearn'], ['#jb-xpcap-jail', 'xpCapJail', 'cbXpCapJail'], ['#jb-xpcap-acts', 'xpCapActs', 'cbXpCapActs']]
+        .forEach(([id, k, key]) => q(id)?.addEventListener('change', e => { cfg[k] = e.target.checked; GM_setValue(key, cfg[k]); }));
+      q('#jb-net-guard')?.addEventListener('change', e => { GM_setValue('cbNetGuardOn', e.target.checked); if (!e.target.checked) _netDown = 0; });
+      q('#jb-login-delay')?.addEventListener('change', e => { GM_setValue('cbLoginDelay', e.target.value); localStorage.removeItem('cbLoginDelayHold'); });
+      q('#jb-sameip-clear')?.addEventListener('click', () => { localStorage.removeItem(LS_SAME_IP); const s = q('#jb-sameip-list'); if (s) s.textContent = 'nobody'; });
+      q('#jb-hits-refresh')?.addEventListener('click', () => { const h = q('#jb-hits'); if (h) h.textContent = jbHitText(); const x = q('#jb-xpcap-now'); if (x) x.textContent = xpCapText(); });
       q('#jb-mission-travel')?.addEventListener('change', e => {
         cfg.missionTravel = e.target.checked; GM_setValue('cbMissionTravel', cfg.missionTravel); paintMission();
       });
@@ -14658,6 +15268,44 @@ try { (function () {
   function missionDoneCount(m) { return ((m && m.tasks) || []).filter(x => parseFloat(x.pct) >= 100).length; }
   function missionNextTask(m) { return ((m && m.tasks) || []).find(x => !(parseFloat(x.pct) >= 100)) || null; }
 
+  /* "Claim reward" (2000.366, from 4.20.324): when every task is done the page
+   * offers this button; the reward is only paid, and the next mission only
+   * becomes available, once it is pressed. Matched by its wording — the
+   * reference has no id for it either. */
+  function missionClaimBtn(doc) {
+    return [...doc.querySelectorAll('input[type="submit"],input[type="button"],button,a')]
+      .find(b => !b.disabled && !b.hasAttribute('disabled') && /claim\s*(?:your\s*)?reward/i.test((b.value || b.textContent || '').trim())) || null;
+  }
+  // mainLoop step. true = it navigated or clicked.
+  function missionClaimStep() {
+    if (!cfg.missionOn || !cfg.missionClaim) return false;
+    const now = Date.now();
+    const num = k => parseInt(localStorage.getItem(k) || '0', 10) || 0;
+    if (/\/missions\.aspx/i.test(location.pathname)) {
+      const b = missionClaimBtn(document);
+      if (!b || now - num('cbMissionClaimAt') < 60000) return false;
+      const m = missionGet() || {};
+      localStorage.setItem('cbMissionClaimAt', String(now));
+      localStorage.setItem('cbActionLockUntil', String(now + 8000));   // a postback, not a stall
+      GM_setValue('cbDueMission', 0);                                  // read the page again afterwards
+      console.log(APP_TAG, '[MISSION] Claiming the reward');
+      tgMsg('mission', `🎁 <b>Mission reward claimed</b>\n${esc(st.player||'?')}${m.title ? ' | ' + esc(m.title) : ''}${[m.cash, m.fmj].filter(Boolean).length ? '\n' + esc([m.cash, m.fmj].filter(Boolean).join(' + ')) : ''}`);
+      b.click();
+      return true;
+    }
+    const m = missionGet();
+    if (!m || !m.claim) { localStorage.removeItem('cbMissionClaimTries'); return false; }
+    if (now - (m.at || 0) > 40 * 60000) return false;
+    // Opened 10, 20, 30 … 60 min apart, so a claim the game refuses can't loop.
+    const tries = num('cbMissionClaimTries');
+    if (now - num('cbMissionClaimGo') < Math.min(6, tries) * 600000) return false;
+    localStorage.setItem('cbMissionClaimGo', String(now));
+    localStorage.setItem('cbMissionClaimTries', String(tries + 1));
+    console.log(APP_TAG, '[MISSION] Reward waiting — opening the missions page to claim it');
+    safeNav('/authenticated/missions.aspx');
+    return true;
+  }
+
   let _missionShapeWarned = false;
   function missionParse(doc) {
     if (!doc || !doc.getElementById('ctl00_userInfo_lblcash')) return false;   // not a signed-in game page
@@ -14685,6 +15333,12 @@ try { (function () {
             instructions: t('ctl00_main_lblInstructions'), difficulty: t('ctl00_main_lblDifficulty'),
             total: t('ctl00_main_lblNumberTasks'), cash: t('ctl00_main_lblMissionRewardCash'),
             fmj: t('ctl00_main_lblMissionRewardFMJ'), tasks, at: Date.now() };
+    }
+
+    if (missionClaimBtn(doc)) {
+      m.claim = true;
+      const pm = missionGet();
+      if (!cfg.missionClaim && !(pm && pm.claim)) tgMsg('mission', `🎁 <b>Mission reward waiting</b>\n${esc(st.player||'?')} | press Claim reward on the missions page`);
     }
 
     // History: file the previous mission when it is evidently over.
@@ -16150,7 +16804,83 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     return p.filter(e => e && e.a && e.t > cut);
   }
 
+  /* === NO MORE XP TODAY (2000.366, from 4.20.324) ===
+   * The game stops paying XP for an action after so many a day. This notices it
+   * from the exact XP readings: how many times each action fired between
+   * readings, and whether XP moved. An action counts as finished for the day
+   * after ≥15 tries with no gain over ≥15 minutes (or 3× its longest dry spell
+   * so far, if that is longer), and only if it has earned before.
+   *   · Several actions share one reading, so XP moving clears crime, GTA and
+   *     booze together — it can be slow to notice, never quick to blame.
+   *   · Jail is judged on its own share: a reading that rose by less than 30%
+   *     of what its busts normally bring was not paying for them.
+   * Jail is then rested until game midnight (cfg.xpCapJail, ~600 requests an
+   * hour that earn nothing); crime / GTA / booze only if you switch that on,
+   * because they still earn cash. Switched back on by hand, an action is left
+   * alone for the rest of the day. Most reliable with "XP per action" on. */
+  const LS_XPCAP = 'cbXpCapState', LS_XPCAP_N = 'cbXpCapN';
+  const XPCAP_ACTS = ['crime', 'gta', 'booze', 'jail'];
+  const XPCAP_TRIES = 15, XPCAP_DRY_MS = 15 * 60 * 1000;
+  function xpCapState() {
+    const s = opJ(LS_XPCAP, {}) || {};
+    const d = gameDayStr();
+    if (s.day !== d) { s.day = d; s.capped = {}; XPCAP_ACTS.forEach(a => { if (s[a]) { s[a].n = 0; s[a].since = 0; } }); }
+    if (!s.capped) s.capped = {};
+    return s;
+  }
+  function xpCapTried(action) {   // from _xpQueue
+    if (!cfg.xpCapLearn || action === 'booze-buy') return;   // buying earns nothing
+    const a = String(action).split('-')[0];
+    if (!XPCAP_ACTS.includes(a)) return;
+    const n = opJ(LS_XPCAP_N, {}); n[a] = (n[a] || 0) + 1; opSet(LS_XPCAP_N, n);
+  }
+  function xpCapOnRead(gained) {   // exact readings only
+    if (!cfg.xpCapLearn) return;
+    const n = opJ(LS_XPCAP_N, {});
+    if (!XPCAP_ACTS.some(a => n[a])) return;
+    localStorage.removeItem(LS_XPCAP_N);
+    const s = xpCapState(), now = Date.now();
+    const jailOnly = !!n.jail && !n.crime && !n.gta && !n.booze;
+    const reset = a => {
+      const x = s[a] || (s[a] = {});
+      if (x.last) x.gap = Math.min(2 * 3600000, Math.max(x.gap || 0, now - x.last));
+      x.last = now; x.n = 0; x.since = 0; x.earned = true;
+    };
+    const dry = a => { const x = s[a] || (s[a] = {}); x.n = (x.n || 0) + n[a]; if (!x.since) x.since = now; };
+    XPCAP_ACTS.forEach(a => {
+      if (!n[a]) return;
+      if (gained <= 0) { dry(a); return; }
+      if (a !== 'jail' || jailOnly) { reset(a); return; }
+      const want = n.jail * jailAvgXp();
+      if (!(want > 0) || n.jail < 5) return;                 // cannot tell
+      if (gained < want * 0.3) dry('jail'); else if (gained > want * 0.7) reset('jail');
+    });
+    XPCAP_ACTS.forEach(a => {
+      const x = s[a];
+      if (!x || !x.earned || s.capped[a] || !n[a]) return;
+      if ((x.n || 0) < XPCAP_TRIES || !x.since || now - x.since < Math.max(XPCAP_DRY_MS, 3 * (x.gap || 0))) return;
+      s.capped[a] = now;
+      const why = `no XP from the last ${x.n} tries (${Math.round((now - x.since) / 60000)} min)`;
+      console.log(`${APP_TAG}[XP] ${a}: ${why} — its XP looks finished for today`);
+      const mt = a === 'jail' && missionNextTask(missionGet());
+      const needed = mt && /jail|bust|break/i.test(mt.task || '');   // the mission still wants busts
+      if ((a === 'jail' ? cfg.xpCapJail : cfg.xpCapActs) && st[a] && !needed) disableActionForDay(a, why);
+      else tgMsg('xpCap', `📉 <b>${a.toUpperCase()}: no more XP today</b>\n${esc(st.player||'?')} | ${why}${needed ? '\nLeft on — your mission needs busts' : '\nLeft on'}`);
+    });
+    opSet(LS_XPCAP, s);
+  }
+  function xpCapText() {
+    const s = xpCapState();
+    return XPCAP_ACTS.map(a => {
+      const x = s[a];
+      if (s.capped[a]) return `${a}: finished since ${new Date(s.capped[a]).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}`;
+      if (!x || !x.earned) return `${a}: no gain seen yet`;
+      return x.n ? `${a}: ${x.n} tries without XP` : `${a}: earning`;
+    }).join(' · ');
+  }
+
   function _xpQueue(action) {
+    try { xpCapTried(action); } catch(_) {}
     const p = xpPendingList();
     p.push({ a: action, t: Date.now() });
     while (p.length > 40) p.shift();
@@ -16416,7 +17146,10 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
       updateXpUI();
       return;
     }
-    if (xp === prev) { maybeFeedNoXpLimiter(false); return; }
+    if (xp === prev) {
+      if (source === 'api') { try { xpCapOnRead(0); } catch(e) { console.warn(APP_TAG, '[XP] cap', e); } }
+      maybeFeedNoXpLimiter(false); return;
+    }
     if (xp < prev) {
       // A genuine decrease (rank reset, or our own overshoot being corrected).
       xpState.total = xp;
@@ -16426,6 +17159,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     }
 
     const gained = parseFloat((xp - prev).toFixed(4));
+    if (source === 'api') { try { xpCapOnRead(gained); } catch(e) { console.warn(APP_TAG, '[XP] cap', e); } }
     xpState.total = xp;
     if (source === 'api') xpState.apiTotal = xp;
 
@@ -16606,7 +17340,8 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
   }
 
   function checkXpCapResets() {
-    if (!cfg.noXpLimiterOn) return;
+    // Not gated on the limiter (2000.366): the learned cap rests jail as well, and
+    // whatever was switched off for the day must come back whichever did it.
     const today = gameDayStr();
     XP_ACTIONS.forEach(action => {
       const capDay = GM_getValue('cbXpCapDay_'+action, '');
@@ -16729,6 +17464,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     };
     XMLHttpRequest.prototype.send = function(...args) {
       if (this._jbXp) {
+        jbHit('bg', '/authenticated/hndlr.ashx');
         this.addEventListener('readystatechange', () => {
           if (this.readyState === 4 && this.status === 200) {
             try {
@@ -17226,7 +17962,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     const bl = (st.blNames || []).map(normName).filter(Boolean);
     const wl = (st.wlNames || []).map(normName).filter(Boolean);
     const tried = dtmTried();
-    cands = cands.filter(c => !bl.includes(c.key) && !tried.includes(c.key));
+    cands = cands.filter(c => !bl.includes(c.key) && !tried.includes(c.key) && !dtmIsSameIp(c.name));
     if (st.whitelist && wl.length) cands = cands.filter(c => wl.includes(c.key));
     if (!cands.length) {
       console.log(APP_TAG, `[DTM] All ${total} advertiser(s) filtered out (blacklist/whitelist/already tried)`);
@@ -17270,6 +18006,69 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     return pick.name;
   }
 
+  /* === SAME-IP PLAYERS (2000.366, from 4.20.324) ===
+   * The game refuses a DTM with somebody on your own IP address. That never
+   * changes for a housemate, so the name is remembered and never invited again.
+   * List and Clear button: Create DTM window. */
+  const LS_SAME_IP = 'cbSameIp';
+  function dtmSameIp() { const a = opJ(LS_SAME_IP, []); return Array.isArray(a) ? a : []; }
+  function dtmIsSameIp(name) { const k = normName(name); return !!k && dtmSameIp().some(n => normName(n) === k); }
+
+  /* === THE DTM PAGE SAYS NO (2000.366, from 4.20.324) ===
+   * "Something went wrong. Please try again" used to be ignored, so the same
+   * button was pressed again every few seconds for 10–20 minutes. Now: wait 3
+   * min, twice; the third time drop the partner and wait 15; after two rounds of
+   * that, tell you and switch Create DTM off. Once per page load. */
+  let _dtmErrSeen = false;
+  function dtmPageError() {   // null = nothing wrong; otherwise what handleCreateDTM should return
+    if (_dtmErrSeen) {
+      if (_dtmErrSeen !== 'wait') return null;
+      const due = parseInt(localStorage.getItem(LS_CREATE_DTM_NEXT) || '0', 10);
+      st.acting = false; st.action = '';
+      if (Date.now() < due) return false;
+      window.location.href = DTM_PAGE + '&_=' + Date.now();   // a fresh page, not this one again
+      return true;
+    }
+    const msg = ['#ctl00_lblMsg', '.TMNErrorFont'].map(s => document.querySelector(s)?.textContent || '').join(' ').replace(/\s+/g, ' ').trim();
+    if (!msg) return null;
+    const stop = why => {
+      console.warn(`${APP_TAG}[CreateDTM] ${why} — Create DTM switched off`);
+      tgMsg('dtmCreate', `🛑 <b>Create DTM switched off</b>\n${esc(st.player||'?')} | ${esc(why)}`);
+      resetCreateDTM(); st.createDTM = false; saveSt(); repaintRibbon();
+      st.acting = false; st.action = ''; GM_setValue('cbActStart', 0);
+      return false;
+    };
+    const again = ms => {
+      localStorage.setItem(LS_CREATE_DTM_NEXT, String(Date.now() + ms));
+      const s0 = parseInt(localStorage.getItem('cbCreateDtmStartedAt') || '0', 10) || Date.now();
+      localStorage.setItem('cbCreateDtmStartedAt', String(s0 + ms));   // our own wait must not trip the "stuck" limit
+      if (document.getElementById('ctl00_main_tbParticipant')) { localStorage.setItem(LS_CREATE_DTM_STATE, 'setup'); localStorage.setItem(LS_CREATE_DTM_STEP, '1'); }
+      _dtmErrSeen = 'wait'; st.acting = false; st.action = ''; GM_setValue('cbActStart', 0);
+      return false;
+    };
+    const invited = localStorage.getItem(LS_DTM_INV_NAME) || '';
+    if (/same\s*ip/i.test(msg) && invited) {
+      _dtmErrSeen = true;
+      if (!dtmIsSameIp(invited)) opSet(LS_SAME_IP, dtmSameIp().concat(invited).slice(-50));
+      console.warn(`${APP_TAG}[CreateDTM] ${invited} is on your IP address — never inviting them again. Game: ${msg.slice(0, 200)}`);
+      if (!cfg.dtmAutoPartner) return stop(`${invited} is on the same IP address as you, so the game refuses a DTM with them. Pick another partner.`);
+      tgMsg('dtmCreate', `🚫 <b>DTM</b>\n${esc(st.player||'?')} | ${esc(invited)} is on your IP address — picking somebody else`);
+      localStorage.removeItem(LS_DTM_CHOSEN); dtmMarkTried(invited); dtmClearKickState();
+      return again(20000);
+    }
+    if (/Something went wrong\.?\s*Please try again/i.test(msg)) {
+      const n = (parseInt(localStorage.getItem('cbDtmErrN') || '0', 10) || 0) + 1;
+      localStorage.setItem('cbDtmErrN', String(n));
+      if (n % 3) { console.warn(`${APP_TAG}[CreateDTM] The game said "Something went wrong" (${n}) — waiting 3 min`); return again(180000); }
+      if (n >= 6) { localStorage.removeItem('cbDtmErrN'); return stop('the game keeps answering "Something went wrong"'); }
+      console.warn(`${APP_TAG}[CreateDTM] "Something went wrong" 3 times — dropping ${invited || 'the partner'} and waiting 15 min`);
+      if (invited) dtmMarkTried(invited);
+      localStorage.removeItem(LS_DTM_CHOSEN); dtmClearKickState();
+      return again(900000);
+    }
+    return null;
+  }
+
   // The partner for the CURRENT invite cycle: whatever was chosen and stored, else
   // the fixed one from the modal.
   function dtmCurrentPartner() {
@@ -17297,6 +18096,12 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     // Clear throttle flags once we actually proceed
     localStorage.removeItem('cbTgOnce_dtm_skip_city');
     localStorage.removeItem('cbTgOnce_dtm_no_partner');
+
+    // The fixed partner is on your IP: the game will only refuse again.
+    if (!cfg.dtmAutoPartner && dtmIsSameIp(st.dtmPartner)) {
+      tgOnce('dtm_same_ip', 21600, `⚠️ <b>DTM</b>\n${esc(st.player||'?')} | ${esc(st.dtmPartner.trim())} is on your IP address — pick another partner`);
+      return;
+    }
 
     // A new cycle picks fresh — never inherit the previous cycle's choice.
     localStorage.removeItem(LS_DTM_CHOSEN);
@@ -17594,6 +18399,8 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
       return false; // resume normal automation
     }
 
+    { const e = dtmPageError(); if (e !== null) return e; }   // 2000.366
+
     const next = parseInt(localStorage.getItem(LS_CREATE_DTM_NEXT) || '0', 10);
     // Still waiting for a scheduled retry — hold position on this page, don't fall through
     /* A LONG WAIT MUST NOT FREEZE EVERYTHING ELSE (2000.335). This held position
@@ -17642,7 +18449,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
           await wait(rndDelay(DLY.normal));
           snapshotXP('dtm');
           storeDtm({ ready: false, total: 7200, h: 2, m: 0, s: 0, at: Date.now() });
-          localStorage.removeItem('cbDtmBuyTries');
+          localStorage.removeItem('cbDtmBuyTries'); localStorage.removeItem('cbDtmErrN');
           try { dtmSetDestination(); } catch(e) { console.warn(APP_TAG, '[DTM] destination', e); }   // 2000.363
           formSubmit(compBtn);
           tgMsg('dtmBuy', `✅ <b>DTM Completed</b>\n${st.player||'?'} | 2h cooldown`);
@@ -17762,7 +18569,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
           if (picked) {
             localStorage.setItem(LS_DTM_CHOSEN, picked);
             who = picked;
-          } else if (st.dtmPartner.trim()) {
+          } else if (st.dtmPartner.trim() && !dtmIsSameIp(st.dtmPartner)) {
             who = st.dtmPartner.trim();            // fall back to the configured partner
             console.log(APP_TAG, '[DTM] No one suitable on the list — using fixed partner', who);
           } else {
@@ -17876,6 +18683,15 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
       try { pumpTgQueue(); } catch(_){}
       setStatus('⛔ STOPPED — no activity');
       schedLoop(5000);
+      return;
+    }
+
+    // A server error page, or no connection: nothing here to act on (2000.366).
+    if (_jbPageErr || _netDown) {
+      try { pumpCriticalAlerts(); } catch(_){}
+      try { pumpTgQueue(); } catch(_){}
+      setStatus(_jbPageErr ? `⚠️ Game error ${_jbPageErr} — see the bar at the top` : '📡 No connection to the game — holding');
+      schedLoop(3000);
       return;
     }
 
@@ -18085,12 +18901,15 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
           if (oc && !oc.inProgress && (oc.ready || (oc.total||0)<=0) && isSchedReady()) triggerCreateOC();
         } catch(_){}
       }
-      if (ocSt !== 'idle') {
+      if (ocSt !== 'idle' && !ocCreateLimits()) {
         const onOc = /\/authenticated\/organizedcrime\.aspx/i.test(location.pathname) && !/p=dtm/i.test(location.search);
         if (onOc) { try { if (await handleCreateOC()) { schedLoop(3000); return; } } catch(_){} }
         else {
           const next = parseInt(localStorage.getItem(LS_OC_NEXT)||'0',10);
-          if (next > 0 && Date.now() >= next && !st.acting) { window.location.href = OC_PATH+'?'+Date.now(); schedLoop(5000); return; }
+          if (next > 0 && Date.now() >= next && !st.acting) {
+            // While the team fills up: look in the background first (2000.366).
+            if (ocSt !== 'polling' || await ocPollPeek()) { window.location.href = OC_PATH+'?'+Date.now(); schedLoop(5000); return; }
+          }
         }
       }
     }
@@ -18148,6 +18967,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     // Network invite to accept · airport to take over (2000.362)
     if (!st.inJail && !st.acting) {
       try { if (ocPayStep()) { schedLoop(4000); return; } } catch(e) { console.warn(APP_TAG, '[OCPAY]', e); }
+      try { if (missionClaimStep()) { schedLoop(4000); return; } } catch(e) { console.warn(APP_TAG, '[MISSION] claim', e); }
       try { if (netJoinStep()) { schedLoop(4000); return; } } catch(e) { console.warn(APP_TAG, '[NETJOIN]', e); }
       try { if (airportStep()) { schedLoop(4000); return; } } catch(e) { console.warn(APP_TAG, '[AIRPORT]', e); }
     }
@@ -18212,6 +19032,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     try { checkSgAccess(); } catch(_){}
     try { maybeFleetCheckin(); } catch(_){} // fire-and-forget; off by default, see maybeFleetCheckin()
     try { maybeKaySync(); } catch(_){}      // fire-and-forget; off by default, see maybeKaySync()
+    try { mailTodoRun(); } catch(_){}       // shot / witness / new mail still waiting for its body (2000.366)
     try { ocPayRead(); } catch(_){}         // OC payout: read a queued completion mail (2000.363)
     try { maybePreSearch(); } catch(_){}    // pre-search (2000.363): background requests only
     if (preSearchHolding() && !st.acting) { setStatus('🔎 Pre-search running…'); schedLoop(2000); return; }
@@ -18682,6 +19503,123 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     } catch(_) {}
   }
 
+  /* === SHOTS ON THE KILL PAGE (2000.366, from 4.20.324) ===
+   * On kill.aspx only: adds up the shots the game reports per target and
+   * estimates how many more bullets are needed, as a range, because the game
+   * gives the health lost as a range. Reads the page in front of you — no
+   * requests, and it never fires anything. */
+  const LS_KSHOT = 'cbKillShots';
+  const KS_LIVE = /You['’]ve shot\s+([\d,]+)\s+(FMJ|JHP)\s+Bullets at\s+(.+?)!\s*They survived and lost between\s+(\d+)%\s+and\s+(\d+)%\s+health/i;
+  const KS_DEAD = /You['’]ve shot\s+([\d,]+)\s+(FMJ|JHP)\s+Bullets at\s+(.+?)!\s*They died/i;
+  function killShotEstimate(x) {   // bullets still needed: [best, worst]
+    if (!x || x.dead || !x.hi || !x.lo) return null;
+    const left = p => Math.max(0, 100 - p);
+    return [Math.ceil(left(x.hi) * x.bullets / x.hi), Math.ceil(left(x.lo) * x.bullets / x.lo)];
+  }
+  function killShotRead() {
+    if (!/\/authenticated\/kill\.aspx/i.test(location.pathname)) return;
+    const txt = ['ctl00_lblMsg', 'ctl00_main_lblResult'].map(i => (document.getElementById(i) || {}).textContent || '').join(' ').replace(/\s+/g, ' ');
+    const m = txt.match(KS_LIVE) || txt.match(KS_DEAD);
+    const all = opJ(LS_KSHOT, {});
+    for (const k in all) if (Date.now() - (all[k].at || 0) > 7 * 86400000) delete all[k];
+    if (m) {
+      // The same message shown again by Back or Reload is not another shot.
+      const nav = (performance.getEntriesByType('navigation')[0] || {}).type;
+      if (!((nav === 'back_forward' || nav === 'reload') && localStorage.getItem('cbKillShotLast') === m[0])) {
+        const name = m[3].trim(), k = name.toLowerCase(), n = parseInt(m[1].replace(/,/g, ''), 10) || 0;
+        const x = !all[k] || all[k].dead ? (all[k] = { name, shots: 0, bullets: 0, lo: 0, hi: 0 }) : all[k];
+        x.shots++; x.bullets += n; x.ammo = m[2].toUpperCase(); x.at = Date.now();
+        if (m[4] !== undefined) { x.lo += +m[4]; x.hi += +m[5]; } else x.dead = true;
+        console.log(`${APP_TAG}[KILL] ${n} ${x.ammo} at ${name} — ${x.dead ? 'dead' : `-${m[4]}–${m[5]}%`}`);
+      }
+      localStorage.setItem('cbKillShotLast', m[0]);
+    }
+    opSet(LS_KSHOT, all);
+    const list = Object.entries(all).sort((a, b) => b[1].at - a[1].at).slice(0, 6);
+    let el = document.getElementById('jb-killshots');
+    if (!list.length) { if (el) el.remove(); return; }
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'jb-killshots';
+      el.style.cssText = 'position:fixed;bottom:52px;left:12px;max-width:340px;z-index:2147483646;background:#1a1a1a;color:#ddd;font:11px monospace;padding:6px 8px;border:1px solid #a4262c;border-radius:4px;';
+      document.documentElement.appendChild(el);
+    }
+    el.textContent = '🎯 Shots so far (Jarvis)';
+    const hand = id => { const e = document.getElementById(id); const n = e ? parseInt(e.textContent.replace(/[^\d]/g, ''), 10) : NaN; return Number.isFinite(n) ? n : null; };
+    const f = n => n.toLocaleString('en-GB');
+    list.forEach(([k, x]) => {
+      const d = document.createElement('div'); d.style.marginTop = '4px';
+      const est = killShotEstimate(x);
+      const have = hand(x.ammo === 'JHP' ? 'ctl00_userInfo_lbljhp' : 'ctl00_userInfo_lblfmj');
+      const s = document.createElement('span');
+      s.textContent = `${x.name}: ${x.shots} shot${x.shots > 1 ? 's' : ''}, ${f(x.bullets)} ${x.ammo} — ` + (x.dead ? 'DEAD'
+        : `lost ${x.lo}–${x.hi}%` + (est ? `, about ${f(est[0])}–${f(est[1])} more needed${have !== null ? (have >= est[1] ? ' (you have enough)' : have >= est[0] ? ' (you may have enough)' : ` (you have ${f(have)})`) : ''}` : ''));
+      const b = document.createElement('button'); b.textContent = '✕'; b.title = 'Forget this target';
+      b.style.cssText = 'margin-left:6px;background:#333;color:#fff;border:none;border-radius:3px;font:10px monospace;cursor:pointer;';
+      b.addEventListener('click', () => { const a2 = opJ(LS_KSHOT, {}); delete a2[k]; opSet(LS_KSHOT, a2); killShotRead(); });
+      d.append(s, b); el.appendChild(d);
+    });
+  }
+
+  /* === CRUSHER WINDOW (2000.366, from 4.20.324) ===
+   * What is in the crusher: read from business.aspx only when you open the
+   * window (or press Refresh) — at most once per 5 minutes on opening. Rows are
+   * newest first, so the car being crushed is the lowest unfinished one. Ids are
+   * the reference's (#ctl00_main_gvCrusherCars etc.), not captured by us. */
+  const LS_CRVIEW = 'cbCrusherView';
+  function crusherParse(doc) {
+    const table = doc.getElementById('ctl00_main_gvCrusherCars');
+    const t = id => ((doc.getElementById(id) || {}).textContent || '').replace(/\s+/g, ' ').trim();
+    if (!table) return doc.getElementById('ctl00_main_btnBuyCrusher') ? { none: true, at: Date.now() } : null;
+    const rows = [...table.querySelectorAll('tr')].filter(r => !r.classList.contains('NewGridTitle') && !r.querySelector('th') && r.cells.length >= 3)
+      .map(r => { const c = i => (r.cells[i].textContent || '').trim(); const s = parseFloat(c(2).replace(/[^0-9.]/g, ''));
+        return { car: c(0), prog: parseFloat(c(1).replace('%', '')) || 0, scrap: Number.isFinite(s) ? s : null }; }).filter(r => r.car);
+    const v = { at: Date.now(), rows, cap: t('ctl00_main_lblCrusherCapacity'), bal: t('ctl00_main_lblCrusherScrapBalance') };
+    for (let i = rows.length - 1; i >= 0; i--) if (rows[i].prog < 100 || rows[i].scrap === null) { v.active = i; break; }
+    const a = v.active === undefined ? null : rows[v.active];
+    const old = opJ(LS_CRVIEW, {}).sample;   // first progress seen for this car → its speed
+    if (a) v.sample = old && old.car === a.car && old.n === rows.length && a.prog >= old.prog ? old : { car: a.car, n: rows.length, prog: a.prog, at: Date.now() };
+    return v;
+  }
+  async function crusherFetch() {
+    if (isHalted()) return 'Jarvis is stopped — nothing is read from the game.';
+    try {
+      const r = await fetch('/authenticated/business.aspx?_=' + Date.now(), { credentials: 'same-origin', cache: 'no-store' });
+      if (!r.ok) return `The game answered ${r.status}.`;
+      const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+      if (respIsLogin(r.url) || docIsLoginForm(doc)) { noteSessionLost('crusher'); return 'You are logged out.'; }
+      const v = crusherParse(doc);
+      if (!v) { console.warn(APP_TAG, '[CRUSHER] business.aspx not recognised — ids: ' + [...doc.querySelectorAll('[id^="ctl00_main_"]')].map(e => e.id).slice(0, 30).join(', ')); return 'The Business page was not recognised (see the console).'; }
+      opSet(LS_CRVIEW, v);
+      return '';
+    } catch(e) { return 'Could not load the Business page.'; }
+  }
+  async function crusherShow(force) {
+    const body = _shadow && _shadow.querySelector('#jb-crusher-body');
+    if (!body) return;
+    let err = '';
+    const old = opJ(LS_CRVIEW, null);
+    if (force || !old || Date.now() - old.at > 5 * 60000) { body.textContent = 'Reading…'; err = await crusherFetch(); }
+    const v = opJ(LS_CRVIEW, null);
+    if (!v) { body.textContent = err || 'Nothing read yet.'; return; }
+    let h = err ? `<div class="jb-sub" style="color:var(--jb-warning)">${esc(err)}</div>` : '';
+    if (v.none) h += '<div>You do not own a crusher.</div>';
+    else {
+      h += `<div class="jb-sub">${v.cap ? 'Capacity ' + esc(v.cap) : ''}${v.bal ? ' · Scrap ' + esc(v.bal) : ''}</div>`;
+      const a = v.active === undefined ? null : v.rows[v.active];
+      if (a) {
+        const waiting = v.rows.slice(0, v.active).filter(r => r.prog < 100).length;
+        const hrs = v.sample ? (v.at - v.sample.at) / 3600000 : 0, moved = v.sample ? a.prog - v.sample.prog : 0;
+        const eta = hrs > 0.02 && moved > 0 ? (100 - a.prog) / (moved / hrs) : null;
+        h += `<div style="font-weight:600;margin-top:4px">Crushing: ${esc(a.car)} — ${a.prog}%</div><div class="jb-sub">${eta !== null ? 'about ' + (eta < 1 ? Math.max(1, Math.round(eta * 60)) + ' min' : eta.toFixed(1) + ' h') + ' left' : 'time left: open this again later to measure its speed'} · ${waiting} waiting</div>`;
+      } else h += '<div>Nothing being crushed.</div>';
+      if (v.rows.length) h += '<table style="width:100%;border-collapse:collapse;font-size:10px;margin-top:4px">' + v.rows.slice(0, 25).map((r, i) =>
+        `<tr${i === v.active ? ' style="font-weight:600"' : ''}><td style="padding:1px 3px">${esc(r.car)}</td><td style="padding:1px 3px;text-align:right">${r.prog}%</td><td style="padding:1px 3px;text-align:right">${r.scrap === null ? '…' : r.scrap}</td></tr>`).join('') + '</table>';
+    }
+    h += `<div class="jb-sub" style="margin-top:4px">Read ${new Date(v.at).toLocaleTimeString('en-GB')}</div>`;
+    body.innerHTML = h;
+  }
+
   /* === DTM DESTINATION (2000.363, from the reference) ===
    * Set on the commit page, just before Complete mission: a mission task
    * "DTM from X - … to Y" → Y when we are in X (X otherwise, as the reference
@@ -18851,6 +19789,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     try { cheyLearnFromOc(); } catch(_){}
     buildUI();
     try { killHoldBar(); } catch(_){}
+    try { killShotRead(); } catch(e) { console.warn(APP_TAG, '[KILL] shots', e); }
     try { softBanBar(); } catch(_){}   // 2000.363
     try { psPaint(); } catch(_){}
     try { localStorage.setItem('cbDiagLastLoad', JSON.stringify({ t: Date.now(), u: (location.pathname + location.search).replace(/[?&]_?=?\d{10,}/g, '').slice(0, 120) })); } catch(_){}
