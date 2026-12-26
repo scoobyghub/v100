@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.367
+// @version      2000.368
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.367
+/*  Jarvis Bot 2000.368
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -442,7 +442,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.367';
+  const APP_VERSION = '2000.368';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -2437,7 +2437,7 @@ try { (function () {
     const c = ntReplyFor(key);
     const test = String(key).startsWith('testplayer:');
     sendNtfy(`${test ? '🧪 TEST PLAYER MAIL' : '🚨 ' + kind}${followup ? ' (reminder)' : ''} — ${st.player || '?'}`,
-             `${ntfyText(msg)}\n\n${c ? NT_REPLY_HOW : 'Answer it in the game. Jarvis never answers a check for you.'}`,
+             `${ntfyText(msg)}\n\n${c ? ntReplyHow() : 'Answer it in the game. Jarvis never answers a check for you.'}`,
              5, [test ? 'test_tube' : 'rotating_light'], true, ntReplyActions(c));
   }
 
@@ -2466,7 +2466,8 @@ try { (function () {
   const LS_NT_OUT   = 'cbNtReplyOut';       // answers: {id, key, to, subj, text, st: new|posted|done, tries, next, at}
   const NT_REPLY_TTL = 12 * 3600000;        // ntfy.sh keeps messages 12h
   const NT_REPLY_MAX = 1000;
-  const NT_REPLY_HOW = 'Tap Reply, type your answer and send it. Jarvis sends exactly what you type, then tells you it went. No ✅ within 2 minutes = not sent, answer in the game.';
+  const NT_BODY_TRIES = 6;
+  function ntReplyHow() { return `Tap Reply, type your answer and send it. Jarvis sends exactly what you type, from ${st.player || 'this player'} only, then tells you it went. No ✅ within 2 minutes = not sent, answer in the game.`; }
   let _ntReplySending = 0, _ntReplyBusy = false, _ntOutLive = '';
   function _ntLoad(k) { try { const a = JSON.parse(localStorage.getItem(k) || '[]'); return Array.isArray(a) ? a : []; } catch(_) { return []; } }
   function _ntSave(k, a) { try { localStorage.setItem(k, JSON.stringify(a)); } catch(_) {} }
@@ -2502,7 +2503,7 @@ try { (function () {
   // Open a mail for replying. Synchronous, and called BEFORE its alert is queued,
   // so the very first push already has the button.
   function ntReplyOpen(key, mid, href, to, subj, test) {
-    if (!ntReplyOn() || !mid || !to || to === 'Unknown') return;
+    if (!ntfyConfigured() || !mid || !to || to === 'Unknown') return;   // the mail's words are pushed with replies off too (2000.368)
     const a = _ntLoad(LS_NT_REPLY).filter(c => Date.now() - c.at < NT_REPLY_TTL && c.key !== key);
     a.push({ key, mid: String(mid), topic: `jbr-${ntReplySecret()}-${mid}`, to: String(to), subj: String(subj || ''),
              href: String(href || ''), at: Date.now(), test: !!test, body: false, tries: 0, seen: [], next: 0 });
@@ -2510,11 +2511,20 @@ try { (function () {
   }
   // The mail's own words, as a second push — you can't answer what you can't read.
   function ntReplyBody(key, body) {
-    const c = ntReplyFor(key);
-    if (!c || c.body || !body) return;
+    const c = _ntLoad(LS_NT_REPLY).find(x => x.key === key);
+    if (!c || c.body || !body || !ntfyConfigured()) return;
     _ntPatch(LS_NT_REPLY, key, { body: true });
-    sendNtfy(`${c.test ? '🧪 ' : ''}✉️ ${c.to} wrote to ${st.player || '?'}`, `${c.subj}\n\n${String(body).slice(0, 2500)}\n\n${NT_REPLY_HOW}`,
-             5, ['envelope'], true, ntReplyActions(c));
+    sendNtfy(`${c.test ? '🧪 ' : ''}✉️ ${c.to} wrote to ${st.player || '?'}`, `${c.subj}\n\n${String(body).slice(0, 2500)}\n\n${ntReplyOn() ? ntReplyHow() : 'Answer it in the game.'}`,
+             5, ['envelope'], true, ntReplyActions(ntReplyFor(key)));
+  }
+  // Read the mail and add its words to the alert, on both channels. Awaited by
+  // checkMail straight after the alert is queued, so the loop cannot change page
+  // under it; ntReplyTick tries again if it still failed (2000.368).
+  async function staffMailWords(key, href) {
+    try {
+      const body = await fetchMailBody(href);
+      if (body) { addCritPreview(key, body); ntReplyBody(key, body); }
+    } catch(_) {}
   }
   function ntReplyNote(text, good) {
     GM_setValue('cbNtReplyLast', JSON.stringify({ at: Date.now(), text: String(text).slice(0, 300), good: !!good }));
@@ -2537,16 +2547,21 @@ try { (function () {
   function ntReplyTick() {
     if (!tabs.isMaster && !tabs.check()) return;   // check() is local only; while stopped the loop never calls it
     ntOutRun();                                   // an answer already received goes out even if the switch is now off
-    if (!ntReplyOn() || _ntReplyBusy) return;
+    if (!ntfyConfigured()) return;
     const now = Date.now();
     const open = _ntLoad(LS_NT_REPLY).filter(c => now - c.at < NT_REPLY_TTL);
     if (!open.length) return;
     // Fetch the words of a mail nobody has read out yet (never while stopped — gmGet refuses).
-    const nb = open.find(c => !c.body && c.tries < 3 && now - c.at > 4000 && now >= (c.bodyNext || 0));
-    if (nb && !isHalted()) {
-      _ntPatch(LS_NT_REPLY, nb.key, { tries: nb.tries + 1, bodyNext: now + 20000 });
-      fetchMailBody(nb.href).then(b => { if (b) ntReplyBody(nb.key, b); }).catch(() => {});
+    const nb = open.find(c => !c.body && now - c.at > 15000 && now >= (c.bodyNext || 0));
+    if (nb && nb.tries >= NT_BODY_TRIES) {
+      _ntPatch(LS_NT_REPLY, nb.key, { body: true });
+      sendNtfy(`✉️ ${nb.to} wrote to ${st.player || '?'}`, `${nb.subj}\n\nJarvis could not read the text of this mail — open it in the game.`, 5, ['warning'], true, ntReplyActions(ntReplyFor(nb.key)));
+      console.warn(`${APP_TAG}[REPLY] mail ${nb.mid}: the text could not be read after ${NT_BODY_TRIES} tries`);
+    } else if (nb && !isHalted()) {
+      _ntPatch(LS_NT_REPLY, nb.key, { tries: nb.tries + 1, bodyNext: now + 15000 });
+      staffMailWords(nb.key, nb.href);
     }
+    if (!ntReplyOn() || _ntReplyBusy) return;
     // Any answers? Often while it is fresh, then easing off.
     const age = now - Math.max(...open.map(c => c.at));
     if (now < (parseInt(localStorage.getItem('cbNtReplyNext') || '0', 10) || 0)) return;
@@ -7364,6 +7379,7 @@ try { (function () {
             ntReplyOpen('testplayer:' + mailId, mailId, href, sender, subject, true);
             sendTestPlayerAlert(mailId, sender, subject);
             staffAlerted = true;
+            await staffMailWords('testplayer:' + mailId, href);
           }
         } else if (!staffDone && (isFromStaff || stSubj || byName)) {
           // A staff id (1–8) needs NOTHING but Telegram — not either switch (user: "always").
@@ -7388,6 +7404,7 @@ try { (function () {
                 sendScriptTestAlert(mailId, sender, subject);
               }
               staffAlerted = true;
+              if (!isTest) await staffMailWords('scriptcheck:' + mailId, href);
             } else if (isTest) {
               // Not seen as a script test: reported as FAILED below, never sent as a real STAFF MAIL.
             } else {
@@ -7403,10 +7420,7 @@ try { (function () {
               if (sender.toLowerCase() !== 'system') ntReplyOpen('staffmail:' + mailId, mailId, href, sender, subject);
               sendStaffAlert(mailId, sender, subject);
               staffAlerted = true;
-              try {
-                const body = await fetchMailBody(href) || '';
-                if (body) { addCritPreview('staffmail:' + mailId, body); ntReplyBody('staffmail:' + mailId, body); }
-              } catch(_){}
+              await staffMailWords('staffmail:' + mailId, href);
             }
           }
         }
@@ -7774,12 +7788,19 @@ try { (function () {
       const doc = new DOMParser().parseFromString(r.html, 'text/html');
       let div = null;
       const panel = doc.querySelector('#ctl00_main_pnlMailRead');
-      if (panel) div = panel.querySelector('.GridRow div[style*="padding"]') || panel.querySelector('.GridRow');
+      // The text sits in the 5px-padded box (4.20.324's selector); another padded
+      // box may come first, so that one is asked for by name (2000.368).
+      if (panel) div = [...panel.querySelectorAll('div[style]')].find(d => /padding:\s*5px/i.test(d.getAttribute('style')) && d.textContent.trim())
+                    || [...panel.querySelectorAll('.GridRow div[style*="padding"], .GridRow')].find(d => d.textContent.trim()) || panel;
       if (!div) div = doc.querySelector('#ctl00_main_lblBody') || doc.querySelector('#ctl00_main_lblMessage');
       if (!div) div = doc.querySelector('div[style*="padding: 5px"],div[style*="padding:5px"]');
       if (!div) return null;
       let html = div.innerHTML||'';
-      html = html.replace(/<br\s*\/?>/gi,'\n').replace(/<img[^>]*>/gi,'');
+      // An image is named, not dropped: a mail that is only a picture used to read as empty.
+      html = html.replace(/<br\s*\/?>/gi,'\n').replace(/<img[^>]*>/gi, t => {
+        const m = t.match(/src\s*=\s*["']?([^"'\s>]+)/i);
+        return m ? ' [' + m[1].split(/[?#]/)[0].split('/').pop().replace(/\.\w+$/, '').replace(/[<>&]/g, '') + '] ' : ' ';
+      });
       const parsed = new DOMParser().parseFromString(`<div>${html}</div>`, 'text/html');
       return (parsed.body.textContent||'').replace(/\r/g,'').replace(/[ \t]+\n/g,'\n').replace(/\n{3,}/g,'\n\n').trim()||null;
     } catch(_) { return null; }
