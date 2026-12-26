@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.370
+// @version      2000.371
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.370
+/*  Jarvis Bot 2000.371
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -442,7 +442,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.370';
+  const APP_VERSION = '2000.371';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -2469,7 +2469,7 @@ try { (function () {
   const NT_REPLY_MAX = 1000;
   const NT_BODY_TRIES = 6;
   function ntReplyHow() { return `Tap this message (or its Reply button), type your answer in the box at the bottom of the page that opens, and send it. Jarvis sends exactly what you type, from ${st.player || 'this player'} only, then tells you it went. No ✅ within 2 minutes = not sent, answer in the game.`; }
-  let _ntReplySending = 0, _ntReplyBusy = false, _ntOutLive = '';
+  let _ntReplyBusy = false, _ntOutLive = '';
   function _ntLoad(k) { try { const a = JSON.parse(localStorage.getItem(k) || '[]'); return Array.isArray(a) ? a : []; } catch(_) { return []; } }
   function _ntSave(k, a) { try { localStorage.setItem(k, JSON.stringify(a)); } catch(_) {} }
   function _ntPatch(k, id, patch) {   // re-read first: a request may have been away for seconds
@@ -2570,10 +2570,9 @@ try { (function () {
     _ntReplyBusy = true;
     const headers = {}, tok = ntfyAuthToken();
     if (tok) headers.Authorization = 'Bearer ' + tok;
-    const since = Math.floor(Math.min(...open.map(c => c.at)) / 1000) - 60;
     GM_xmlhttpRequest({
       method: 'GET', timeout: 15000, headers,
-      url: `${ntfyBase()}/${open.map(c => c.topic).join(',')}/json?poll=1&since=${since}`,
+      url: `${ntfyBase()}/${open.map(c => c.topic).join(',')}/json?poll=1&since=12h`,
       onload: r => {
         _ntReplyBusy = false;
         if (r.status === 200) { ntReplyTake(r.responseText); return; }
@@ -2613,55 +2612,95 @@ try { (function () {
     ntReplyNote(`${head} ${c.to}: ${why}`, good);
     (good ? console.log : console.warn)(`${APP_TAG}[REPLY] ${t}: ${why}`);
   }
-  function ntReplySending() { return _ntReplySending && Date.now() - _ntReplySending < 45000; }
-  async function ntOutRun() {
-    if (_ntOutLive || _navigating) return;
+  /* SENDING IT (rewritten 2000.371). 367 posted the form in the background, as
+   * 4.20.324's boardSendMail does. Live (Chef, 26/12, twice): the game answered
+   * 200 with NO message and nothing was in the sent folder — it was ignored. So
+   * now the tab opens the game's own send page, fills in the boxes and presses
+   * the game's own Send button; the next page load reads what the game says.
+   *   new → (go to mailbox.aspx?p=s) → fill, mark 'posted', click → read the result
+   * 'posted' is stored BEFORE the click, and a posted answer is never sent again.
+   * The loop and safeNav stand still meanwhile (ntReplySending). */
+  const NT_COMPOSE = '/authenticated/mailbox.aspx?p=s';
+  const NT_OUT_MAX_MS = 10 * 60000;
+  function ntReplySending() {
+    return _ntLoad(LS_NT_OUT).some(o => (o.st === 'new' && Date.now() - o.at < 90000 && o.tries < 5) || (o.st === 'posted' && Date.now() - (o.postedAt || 0) < 30000));
+  }
+  function ntOnCompose() {
+    return /\/mailbox\.aspx$/i.test(location.pathname) && /[?&]p=s(&|$)/i.test(location.search);
+  }
+  // What the page says after Send. The usual label first, then any message box.
+  function ntGameSaid() {
+    const vis = e => e && (e.textContent || '').replace(/\s+/g, ' ').trim();
+    for (const q of ['#ctl00_lblMsg', '#ctl00_main_lblMsg', '#ctl00_main_lblMessage', '[id*="pnlMessage"]', '.TMNErrorFont', '[id*="Validator"], [id*="ValidationSummary"]']) {
+      for (const e of document.querySelectorAll(q)) {
+        const t = vis(e);
+        if (t && !(/Validator|ValidationSummary/.test(e.id) && getComputedStyle(e).display === 'none')) return t;
+      }
+    }
+    return '';
+  }
+  // The send form's shape — ids and types only, never what is in the boxes. For Copy diagnostics.
+  function ntFormShape() {
+    try {
+      const l = [...document.querySelectorAll('[id^="ctl00_main"]')].filter(e => /^(INPUT|TEXTAREA|SELECT|BUTTON|A|SPAN)$/.test(e.tagName)).slice(0, 30)
+        .map(e => `${e.tagName.toLowerCase()}${e.type && e.tagName !== 'A' ? ':' + e.type : ''}#${e.id.replace('ctl00_main_', '')}${e.disabled ? ' (disabled)' : ''}`);
+      GM_setValue('cbNtReplyForm', `${location.pathname.split('/').pop()}${location.search.replace(/id=\d+/, 'id=…')} — ${l.join(', ') || 'no controls'}`);
+    } catch(_) {}
+  }
+  function ntOutRun() {
+    if (_ntOutLive || _navigating || _jbPageErr || _netDown) return;
+    if (!/^\/authenticated\//i.test(location.pathname)) return;
     const now = Date.now(), all = _ntLoad(LS_NT_OUT);
-    // Posted by a page that has since gone: it may or may not have arrived. Never again.
-    const lost = all.find(o => o.st === 'posted');
-    if (lost) {
-      _ntPatch(LS_NT_OUT, lost.id, { st: 'done' });
-      ntReplyTell(lost, false, 'NOT CONFIRMED — the page changed while it was being sent. It may have gone: check your sent mail in the game before answering again.', lost.text);
+    const end = (o, good, why) => {
+      _ntPatch(LS_NT_OUT, o.id, { st: 'done' }); ntReplyTell(o, good, why, o.text);
+      if (good) clearCriticalAlert(o.key); else ntFormShape();
+    };
+    const verdict = o => {
+      const said = ntGameSaid();
+      if (!said) { end(o, false, 'NOT CONFIRMED — the game showed no message. Check your sent mail in the game before answering again.'); return; }
+      const bad = /\b(not|unable|cannot|can't|couldn't|unsuccessful\w*|invalid|error|failed|wait|required)\b/i.test(said);
+      if (!bad && /\bsent\b|success/i.test(said)) end(o, true, `The game said: ${said.slice(0, 200)}`);
+      else if (bad) end(o, false, `The game said: ${said.slice(0, 200)}`);
+      else end(o, false, `NOT CONFIRMED — the game said: ${said.slice(0, 200)}. Check your sent mail in the game before answering again.`);
+    };
+    const p = all.find(o => o.st === 'posted');
+    if (p) {   // this page is what came back after Send
+      if (/\/mailbox\.aspx$/i.test(location.pathname)) verdict(p);
+      else end(p, false, 'NOT CONFIRMED — the page changed while it was being sent. It may have gone: check your sent mail in the game before answering again.');
       return;
     }
     const o = all.find(x => x.st === 'new' && now >= x.next);
     if (!o) return;
-    if (!/^\/authenticated\//i.test(location.pathname)) return;
-    _ntOutLive = o.id; _ntReplySending = now;
+    if (now - o.at > NT_OUT_MAX_MS) { end(o, false, 'Jarvis could not get to the send page for 10 minutes. Answer in the game.'); return; }
+    if (st.acting && now - o.at < 15000) return;          // let a click already under way finish first
+    const to = document.getElementById('ctl00_main_tbSendTo'), subj = document.getElementById('ctl00_main_tbSubject'),
+          msg = document.getElementById('ctl00_main_tbMessage'), btn = document.getElementById('ctl00_main_btnSend');
+    if (!(ntOnCompose() && to && subj && msg && btn)) {
+      if (o.tries >= 4) { end(o, false, (ntOnCompose() ? "The game's send page has no form I know" : 'Jarvis could not open the send page') + ' — answer in the game.'); return; }
+      _ntPatch(LS_NT_OUT, o.id, { tries: o.tries + 1, next: now + 8000 });
+      setStatus(`↩️ Opening the send page to answer ${o.to}…`);
+      _ntOutLive = o.id;
+      setTimeout(() => { _ntOutLive = ''; }, 8000);       // the page did not change after all — try again
+      window.location.href = NT_COMPOSE;                  // not safeNav: this is you answering, even while stopped
+      return;
+    }
+    _ntOutLive = o.id;
     setStatus(`↩️ Sending your answer to ${o.to}…`);
-    let posted = false;
-    const end = (good, why) => { _ntPatch(LS_NT_OUT, o.id, { st: 'done' }); ntReplyTell(o, good, why, o.text); if (good) clearCriticalAlert(o.key); };
-    try {
-      _ntPatch(LS_NT_OUT, o.id, { tries: o.tries + 1, next: now + 15000 });
-      const url = '/authenticated/mailbox.aspx?p=s';
-      const g = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
-      if (respIsLogin(g.url)) { end(false, 'This player is signed out. Sign in and answer in the game.'); return; }
-      if (!g.ok) throw new Error('HTTP ' + g.status);
-      const doc = new DOMParser().parseFromString(await g.text(), 'text/html');
-      const f = id => doc.getElementById('ctl00_main_' + id);
-      const to = f('tbSendTo'), subj = f('tbSubject'), msg = f('tbMessage'), btn = f('btnSend');
-      if (!to || !subj || !msg || !btn) throw new Error("the game's send-mail form was not found");
-      const p = new URLSearchParams();
-      (btn.closest('form') || doc).querySelectorAll('input[type="hidden"][name]').forEach(i => p.set(i.name, i.value));
-      p.set(to.name, o.to);
-      p.set(subj.name, (/^re:/i.test(o.subj) ? o.subj : 'Re: ' + (o.subj || 'your message')).slice(0, subj.maxLength > 0 ? subj.maxLength : 60));
-      p.set(msg.name, o.text);
-      p.set(btn.name, btn.value);
-      if (!_ntPatch(LS_NT_OUT, o.id, { st: 'posted' })) return;
-      posted = true;
-      const r = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: p.toString() });
-      const el = new DOMParser().parseFromString(await r.text(), 'text/html').getElementById('ctl00_lblMsg');
-      const said = ((el && el.textContent) || '').replace(/\s+/g, ' ').trim();
-      if (!r.ok || !said || respIsLogin(r.url)) { end(false, `NOT CONFIRMED — ${!r.ok ? 'the game answered HTTP ' + r.status : 'the game showed no message'}. Check your sent mail in the game before answering again.`); return; }
-      const bad = /\b(not|unable|cannot|can't|couldn't|unsuccessful\w*|invalid|error|failed|wait)\b/i.test(said) || (el.classList.contains('TMNErrorFont') && !/success/i.test(said));
-      end(!bad, `The game said: ${said.slice(0, 200)}`);
-    } catch (e) {
-      const why = (e && e.message) || String(e);
-      if (_navigating || _jbUnloading) return;       // cut off by a page change: the next page carries on
-      if (posted) end(false, `NOT CONFIRMED (${why}). Check your sent mail in the game before answering again.`);
-      else if (o.tries + 1 >= 4) end(false, `${why} — gave up after 4 tries. Answer in the game.`);
-      else console.warn(`${APP_TAG}[REPLY] try ${o.tries + 1} failed: ${why} — again in 15s`);
-    } finally { _ntOutLive = ''; _ntReplySending = 0; }
+    const put = (el, v) => { el.focus(); el.value = v; for (const ev of ['input', 'change', 'blur']) el.dispatchEvent(new Event(ev, { bubbles: true })); };
+    const max = subj.maxLength > 0 ? subj.maxLength : 60;
+    put(to, o.to);
+    put(subj, (/^re:/i.test(o.subj) ? o.subj : 'Re: ' + (o.subj || 'your message')).slice(0, max));
+    put(msg, o.text);
+    setTimeout(() => {
+      const b = document.getElementById('ctl00_main_btnSend');
+      if (!b || to.value !== o.to || msg.value !== o.text) {   // something changed the boxes: nothing pressed, try again
+        _ntPatch(LS_NT_OUT, o.id, { tries: o.tries + 1, next: Date.now() + 3000 }); _ntOutLive = ''; return;
+      }
+      if (!_ntPatch(LS_NT_OUT, o.id, { st: 'posted', postedAt: Date.now() })) return;
+      b.click();
+      // Still here after 20s: the page refused to submit (or is very slow) — say what it shows.
+      setTimeout(() => { if (!_jbUnloading) { const c = _ntLoad(LS_NT_OUT).find(x => x.id === o.id); if (c && c.st === 'posted') verdict(c); _ntOutLive = ''; } }, 20000);
+    }, 700);
   }
 
   function ntfyModOnline(names) {
@@ -4109,7 +4148,7 @@ try { (function () {
       modMessageTest: (() => { const t = modTestLoad(); return !t ? 'never run' : t.done ? `${t.ok ? 'PASSED' : 'FAILED'} ${tm(t.end || t.at)} — ${t.note}` : `pending, due ${tm(t.due)}`; })(),
       phoneReply: (() => { try {   // never the topics or the words — both are private
         const l = JSON.parse(GM_getValue('cbNtReplyLast', 'null'));
-        return `${ntfy.reply ? 'on' : 'off'} · test ids: ${ntTestIds().join(', ') || 'none'} · open: ${_ntLoad(LS_NT_REPLY).length} · answers waiting: ${_ntLoad(LS_NT_OUT).filter(o => o.st !== 'done').length} · last: ${l ? tm(l.at) + ' ' + l.text : 'never used'}`;
+        return `${ntfy.reply ? 'on' : 'off'} · test ids: ${ntTestIds().join(', ') || 'none'} · open: ${_ntLoad(LS_NT_REPLY).length} · answers waiting: ${_ntLoad(LS_NT_OUT).filter(o => o.st !== 'done').length} · last: ${l ? tm(l.at) + ' ' + l.text : 'never used'} · send form: ${GM_getValue('cbNtReplyForm', '') || 'not recorded'}`;
       } catch (_) { return '?'; } })(),
       pendingCriticalAlerts: J('cbCritAlerts', []).map(c => `${c.key}  (${String(c.msg || '').replace(/<[^>]+>/g, '').slice(0, 120)})`),
       // 2000.351: which rank Jarvis last saw, and every rank-up it detected + what Discord did.
