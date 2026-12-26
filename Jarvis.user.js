@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.362
+// @version      2000.363
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.362
+/*  Jarvis Bot 2000.363
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -287,7 +287,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.362';
+  const APP_VERSION = '2000.363';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -1065,6 +1065,85 @@ try { (function () {
       } catch(_) {}
     }
 
+    /* === LOGIN LOOP GUARD (2000.363, from 4.20.324) ===
+     * Counts arrivals on this page that are past every deliberate reason to be
+     * here (halted, parked, sleeping, a watch-logout window — those return
+     * before the count). In 10 minutes: every 3rd arrival goes round via the
+     * home page (Default.aspx?show=1 → back here in 6s) for a clean start; the
+     * 9th STOPS auto-login and alerts once (Telegram "Stuck on login" + NTFY).
+     * The fields are still filled and you can log in by hand; reaching any game
+     * page clears the stop. Settings → System → Login switches it off. */
+    const LS_LL_ARR = 'cbLoginArrivals', LS_LL_HALT = 'cbLoginLoopHalt', LS_LL_ALERTED = 'cbLoginLoopAlerted';
+    // Self-contained for the same reason as loginStuckTelegram: ntfy/sendNtfy are not declared yet here.
+    function loginLoopNtfy(title, msg) {
+      try {
+        if (!GM_getValue('cbNtEnabled', false)) return;
+        const topic = String(GM_getValue('cbNtTopic', '') || '').trim();
+        const base = String(GM_getValue('cbNtServer', 'https://ntfy.sh') || '').trim().replace(/\/+$/, '') || 'https://ntfy.sh';
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(topic) || !/^https:\/\/[^\s/]+/i.test(base)) return;
+        const tok = String(GM_getValue('cbNtToken', '') || '').trim();
+        const headers = { 'Content-Type': 'application/json' };
+        if (/^tk_[A-Za-z0-9]{8,64}$/.test(tok)) headers.Authorization = 'Bearer ' + tok;
+        GM_xmlhttpRequest({ method: 'POST', url: base, timeout: 15000, headers,
+          data: JSON.stringify({ topic, title, message: msg, priority: 5, tags: ['lock', 'rotating_light'] }) });
+      } catch(_) {}
+    }
+    function loginLoopHaltScreen(n) {
+      showOverlay(`🔁 LOGIN LOOP\n${n ? n + ' login page loads in 10 min.\n' : ''}Auto-login is STOPPED.\nRestart the browser if it wants an update,\nthen press Clear — or log in by hand.`);
+      try {
+        if (overlay && !document.getElementById('jb-ll-clear')) {
+          const b = document.createElement('button');
+          b.id = 'jb-ll-clear';
+          b.textContent = '✅ Clear and try again';
+          Object.assign(b.style, { display:'block', margin:'8px auto 0', padding:'6px 12px', cursor:'pointer',
+            background:'#107c10', color:'#fff', border:'none', borderRadius:'3px', font:'600 13px Segoe UI,sans-serif' });
+          b.addEventListener('click', () => {
+            [LS_LL_ARR, LS_LL_HALT, LS_LL_ALERTED].forEach(k => localStorage.removeItem(k));
+            localStorage.setItem(LS_ATT, '0'); localStorage.setItem(LS_PAU, 'false');
+            reloadCleanLogin();
+          });
+          overlay.appendChild(b);
+          overlay.style.pointerEvents = 'auto';
+        }
+      } catch(_) {}
+      if (localStorage.getItem(LS_LL_ALERTED) !== '1') {
+        localStorage.setItem(LS_LL_ALERTED, '1');
+        const who = GM_getValue('cbPlayer', '') || '?';
+        loginStuckTelegram('🔁 <b>LOGIN LOOP — auto-login stopped</b>' + String.fromCharCode(10) +
+          who + ' | ' + fmtDate() + String.fromCharCode(10) +
+          (n ? n + ' login page loads in 10 min.' : 'Login keeps failing.') + String.fromCharCode(10) +
+          'Restart the browser, then press Clear on the login page (or log in by hand).');
+        loginLoopNtfy('🔁 Stuck on login — ' + who, (n ? n + ' login page loads in 10 min. ' : '') + 'Auto-login stopped. Restart the browser, then press Clear on the login page.');
+      }
+    }
+    function loginLoopGuard() {   // true = stop here, no auto-login on this load
+      const now = Date.now();
+      if (localStorage.getItem(LS_LL_HALT) === '1') {
+        console.warn('[JB Login] Login loop stop is on — not logging in (press Clear on the overlay, or log in by hand)');
+        loginLoopHaltScreen(0);
+        return true;
+      }
+      let arr = [];
+      try { arr = JSON.parse(localStorage.getItem(LS_LL_ARR) || '[]'); } catch(_) {}
+      if (!Array.isArray(arr)) arr = [];
+      arr = arr.filter(t => now - t < 10 * 60000);
+      arr.push(now);
+      localStorage.setItem(LS_LL_ARR, JSON.stringify(arr));
+      if (arr.length >= 9) {
+        localStorage.setItem(LS_LL_HALT, '1');
+        console.warn('[JB Login] LOGIN LOOP — ' + arr.length + ' login page loads in 10 min; auto-login stopped');
+        loginLoopHaltScreen(arr.length);
+        return true;
+      }
+      if (arr.length % 3 === 0) {
+        console.warn('[JB Login] ' + arr.length + ' login page loads in 10 min — going round via the home page, then back');
+        showOverlay('🔁 Login keeps failing\nvia the home page, then back…');
+        setTimeout(() => location.replace(location.origin + '/Default.aspx?show=1'), 1500 + Math.floor(Math.random() * 1000));
+        return true;
+      }
+      return false;
+    }
+
     function nudgeLoginFields() {
       try {
         const u = document.getElementById(UID), p = document.getElementById(PID);
@@ -1387,6 +1466,10 @@ try { (function () {
         return;
       }
 
+      // Login loop guard (2000.363) — see LOGIN LOOP GUARD above.
+      if (GM_getValue('cbLoginLoopGuard', true)) { if (loginLoopGuard()) return; }
+      else [LS_LL_ARR, LS_LL_HALT, LS_LL_ALERTED].forEach(k => localStorage.removeItem(k));
+
       /* Past every deliberate reason to be here (halted, parked, sleeping, a
        * watch-logout window), so from now on still sitting on this page is a
        * fault worth chasing rather than a state we chose. */
@@ -1414,6 +1497,10 @@ try { (function () {
     // We are in — retire the stuck-login watchdog's stamps so the next visit to
     // the login page starts its clock from scratch.
     ['cbLoginPageSince','cbLoginPageAlerted','cbLoginPageNudged'].forEach(k => localStorage.removeItem(k));
+    if (localStorage.getItem('cbLoginLoopHalt') === '1') {   // signed in after all — the loop stop has done its job (2000.363)
+      ['cbLoginArrivals','cbLoginLoopHalt','cbLoginLoopAlerted'].forEach(k => localStorage.removeItem(k));
+      console.log(APP_TAG, '[LOGIN] Signed in — login loop stop cleared');
+    }
     const la = parseInt(localStorage.getItem('cbLoginAttempts')||'0',10);
     if (la > 0 || localStorage.getItem('cbLoginPaused') === 'true') {
       localStorage.setItem('cbLoginAttempts','0');
@@ -1504,6 +1591,15 @@ try { (function () {
     netJoinOn:    GM_getValue('cbNetJoinOn', false),
     netJoinFrom:  GM_getValue('cbNetJoinFrom', ''),
     airportOn:    GM_getValue('cbAirportOn', false),
+    // 2000.363: pre-search (kill page), OC payout (leader), DTM destination.
+    preSearchOn:  GM_getValue('cbPreSearchOn', false),
+    preSearchNames: GM_getValue('cbPreSearchNames', ''),
+    preSearchQty: GM_getValue('cbPreSearchQty', 1),
+    preSearchInt: GM_getValue('cbPreSearchInt', 10),
+    preSearchDev: GM_getValue('cbPreSearchDev', ''),
+    ocPayoutOn:   GM_getValue('cbOcPayoutOn', false),
+    ocPayoutPct:  GM_getValue('cbOcPayoutPct', 25),
+    dtmDestOn:    GM_getValue('cbDtmDestOn', true),
     scrapFloor:   GM_getValue('cbScrapFloor', 5),      // stop converting below this much scrap
     // Background heal: top health up via same-origin POSTs instead of navigating.
     bgHealOn:     GM_getValue('cbBgHealOn', true),
@@ -1902,7 +1998,8 @@ try { (function () {
     { key:'mission',     label:'Missions',              def:true  },
     { key:'ocGear',      label:'OC gear bought/missing', def:true  },
     { key:'netJoin',     label:'Network joined',        def:true  },
-    { key:'airport',     label:'Airport take-over',     def:true  }
+    { key:'airport',     label:'Airport take-over',     def:true  },
+    { key:'ocPayout',    label:'OC payout',             def:true  }
   ];
 
   const tgMsgOn = {};
@@ -3665,6 +3762,9 @@ try { (function () {
 
     const body = (panel.innerText || panel.textContent || '').trim();
     if (!ANTIBOT_RE.test(body)) return false;   // a staff question — leave it to checkSqlCheck
+    // Cleared by hand from the soft-ban bar (2000.363): that same expiry no longer pauses.
+    const _sbCleared = Number(GM_getValue('cbSoftBanCleared', 0)) || 0;
+    if (_sbCleared && parseSoftBanExpiry(body) === _sbCleared) return false;
 
     paused = true; _pauseWhy = 'anti-bot / soft-ban message on screen';
 
@@ -6336,6 +6436,185 @@ try { (function () {
     return false;
   }
 
+  /* === OC PAYOUT (2000.363, from the reference's OC_PAYOUT) ===
+   * When the game's "Organized Crime Notification" mail names YOU as the
+   * commander — "X has successfully robbed the casino with A as TP, B as WM and
+   * C as EE! … total of $N" — each of the three is sent cfg.ocPayoutPct % of the
+   * total from the money form on playerproperty.aspx. Off by default.
+   *
+   * NEVER PAYS TWICE, and that outranks paying at all:
+   *   · the mail is queued synchronously when checkMail sees it (no await
+   *     between noticing it and keeping it — the 2000.350 rule), read later,
+   *     and recorded as done in the same step that builds the payments;
+   *   · what is being sent is written BEFORE the click, with the cash in hand;
+   *   · a payment counts as sent when cash fell by at least the amount or the
+   *     game says it was sent. It is retried ONLY when the game visibly refused
+   *     it or cash did not move at all — anything in between stops and asks you
+   *     to check and pay by hand.
+   * Form ids are the reference's (#ctl00_main_tbMoneyTo / tbMoneyAmt /
+   * btnSendMoney), not captured by us. The transfer-agency dropdown is left as
+   * the page has it (the reference picks a "TF" agency — not copied). */
+  const LS_OCPAY_MAILS = 'cbOcPayMails';    // [{mid, href, at, tries}] completion mails to read
+  const LS_OCPAY_DONE  = 'cbOcPayDone';     // mail ids already read
+  const LS_OCPAY_Q     = 'cbOcPayQueue';    // [{mid, name, amount, at, tries, visits, nextAt, short}]
+  const LS_OCPAY_FLY   = 'cbOcPayInFlight'; // {name, amount, cashBefore, at}
+  const OCPAY_PATH = '/authenticated/playerproperty.aspx';
+  const OCPAY_ROLES_RE = /(\S+)\s+has successfully (?:robbed|completed)[\s\S]*?with\s+(\S+)\s+as TP,\s*(\S+)\s+as WM\s+and\s+(\S+)\s+as EE/i;
+  const OCPAY_TOTAL_RE = /total of \$\s*([\d,]+)/i;
+  let _ocPayBusy = false;
+  function opJ(k, d) { try { const v = JSON.parse(localStorage.getItem(k) || 'null'); return v == null ? d : v; } catch(_) { return d; } }
+  function opSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch(_) {} }
+  function opCash(doc) {
+    const el = (doc || document).getElementById('ctl00_userInfo_lblcash');
+    if (!el) return null;
+    const n = parseInt((el.textContent || '').replace(/[^0-9]/g, ''), 10);
+    return Number.isFinite(n) ? n : null;
+  }
+  function opMoney(n) { return '$' + Number(n || 0).toLocaleString('en-GB'); }
+  // From checkMail, synchronously, the moment a NEW completion mail is seen.
+  function ocPayNoteMail(mid, href) {
+    if (!cfg.ocPayoutOn || !mid || !href) return;
+    const done = opJ(LS_OCPAY_DONE, []);
+    const wait = opJ(LS_OCPAY_MAILS, []);
+    if (done.includes(String(mid)) || wait.some(w => w.mid === String(mid))) return;
+    wait.push({ mid: String(mid), href, at: Date.now(), tries: 0 });
+    opSet(LS_OCPAY_MAILS, wait.slice(-10));
+    console.log(`${APP_TAG}[OCPAY] OC completion mail ${mid} queued to read`);
+  }
+  function ocPayGiveUp(item, why) {
+    console.warn(`${APP_TAG}[OCPAY] NOT paid: ${item.name} ${opMoney(item.amount)} — ${why}`);
+    tgMsg('ocPayout', `⚠️ <b>OC payout NOT sent</b>\n${esc(st.player||'?')} | ${esc(item.name)} ${opMoney(item.amount)}\n${esc(why)}\nPay by hand if it is still owed.`);
+  }
+  // Fire-and-forget from mainLoop: read one queued mail, build the payments.
+  async function ocPayRead() {
+    if (!cfg.ocPayoutOn || _ocPayBusy || isHalted() || !tabs.isMaster) return;
+    const wait = opJ(LS_OCPAY_MAILS, []);
+    if (!wait.length) return;
+    const w = wait[0];
+    if (Date.now() - (w.at || 0) > 24 * 3600000 || (w.tries || 0) >= 5) {
+      opSet(LS_OCPAY_MAILS, wait.slice(1));
+      console.warn(`${APP_TAG}[OCPAY] Gave up reading OC mail ${w.mid}`);
+      return;
+    }
+    if (Date.now() - (w.lastTry || 0) < 30000) return;
+    const me = String(st.player || '').trim().toLowerCase();
+    if (!me) return;
+    _ocPayBusy = true;
+    w.tries = (w.tries || 0) + 1; w.lastTry = Date.now(); opSet(LS_OCPAY_MAILS, wait);
+    try {
+      const body = await fetchMailBody(w.href);
+      if (!body) return;   // retried in 30s
+      const txt = body.replace(/\s+/g, ' ');
+      const done = opJ(LS_OCPAY_DONE, []);
+      const rest = opJ(LS_OCPAY_MAILS, []).filter(x => x.mid !== w.mid);
+      if (done.includes(w.mid)) { opSet(LS_OCPAY_MAILS, rest); return; }
+      // Recorded as read in the SAME step that builds the payments — nothing between.
+      done.push(w.mid); opSet(LS_OCPAY_DONE, done.slice(-40)); opSet(LS_OCPAY_MAILS, rest);
+      const rm = txt.match(OCPAY_ROLES_RE), tm = txt.match(OCPAY_TOTAL_RE);
+      const total = tm ? parseInt(tm[1].replace(/,/g, ''), 10) || 0 : 0;
+      if (!rm || !total) { console.log(`${APP_TAG}[OCPAY] Mail ${w.mid}: no commander/total in it (OC bonus mail?) — nothing to pay. Text: ${txt.slice(0, 200)}`); return; }
+      const clean = s => String(s || '').replace(/[!.,;:]+$/, '').trim();
+      const commander = clean(rm[1]);
+      if (commander.toLowerCase() !== me) { console.log(`${APP_TAG}[OCPAY] ${commander} led that OC, not you — nothing to pay`); return; }
+      const pct = Math.max(1, Math.min(33, parseInt(cfg.ocPayoutPct, 10) || 25));
+      const amount = Math.floor(total * pct / 100);
+      const names = [...new Set([rm[2], rm[3], rm[4]].map(clean).filter(n => n && n.toLowerCase() !== me))];
+      if (!amount || !names.length) return;
+      const q = opJ(LS_OCPAY_Q, []);
+      names.forEach(name => q.push({ mid: w.mid, name, amount, at: Date.now(), tries: 0, visits: 0, nextAt: 0, short: 0 }));
+      opSet(LS_OCPAY_Q, q);
+      console.log(`${APP_TAG}[OCPAY] Your OC paid ${opMoney(total)} — sending ${pct}% (${opMoney(amount)}) each to ${names.join(', ')}`);
+      tgMsg('ocPayout', `💰 <b>OC payout queued</b>\n${esc(st.player||'?')} | total ${opMoney(total)}\n${pct}% each = ${opMoney(amount)} → ${esc(names.join(', '))}`);
+    } catch(e) {
+      console.warn(`${APP_TAG}[OCPAY] reading mail ${w.mid} failed`, e && e.message || e);
+    } finally { _ocPayBusy = false; }
+  }
+  // mainLoop step. true = it navigated or clicked.
+  function ocPayStep() {
+    if (!cfg.ocPayoutOn) return false;
+    const q = opJ(LS_OCPAY_Q, []);
+    if (!q.length) { localStorage.removeItem(LS_OCPAY_FLY); return false; }
+    const item = q[0];
+    const save = () => opSet(LS_OCPAY_Q, q);
+    const drop = why => { q.shift(); save(); localStorage.removeItem(LS_OCPAY_FLY); if (why) ocPayGiveUp(item, why); };
+    if (Date.now() - (item.at || 0) > 24 * 3600000) { drop('not sent within 24h'); return false; }
+    const onPage = /\/authenticated\/playerproperty\.aspx$/i.test(location.pathname) && !new URLSearchParams(location.search).get('p');
+    const fly = opJ(LS_OCPAY_FLY, null);
+    if (fly && fly.name === item.name && fly.amount === item.amount) {
+      // This page must have loaded AFTER the click, or we are still waiting on it.
+      const loadedAt = (performance && performance.timeOrigin) || 0;
+      if (loadedAt && loadedAt < fly.at) return Date.now() - fly.at < 20000;
+      const cashNow = opCash(document);
+      const msg = onPage ? (document.getElementById('ctl00_lblMsg')?.textContent || '').replace(/\s+/g, ' ').trim() : '';
+      if (cashNow === null) return false;
+      if ((fly.cashBefore - cashNow >= item.amount) || /\b(sent|transferred|successful)/i.test(msg)) {
+        q.shift(); save(); localStorage.removeItem(LS_OCPAY_FLY);
+        console.log(`${APP_TAG}[OCPAY] Sent ${opMoney(item.amount)} to ${item.name}${msg ? ' — game: ' + msg : ''}`);
+        tgMsg('ocPayout', `✅ <b>OC payout sent</b>\n${esc(st.player||'?')} | ${opMoney(item.amount)} → ${esc(item.name)}`);
+        return false;
+      }
+      localStorage.removeItem(LS_OCPAY_FLY);
+      if (/not enough|insufficient|don.?t have|enough (?:cash|money)/i.test(msg)) {
+        item.nextAt = Date.now() + 30 * 60000; item.short = (item.short || 0) + 1; save();
+        console.warn(`${APP_TAG}[OCPAY] Not enough cash for ${item.name} — game: ${msg}. Trying again in 30 min`);
+        if (item.short >= 6) drop(`not enough cash (game: ${msg})`);
+        return false;
+      }
+      if (msg && /does ?n.?o?t exist|not found|invalid|no such|cannot|can.?t|unable/i.test(msg)) { drop(`the game refused it: ${msg}`); return false; }
+      // No word from the game and cash did not move at all → it did not go. Anything else is unclear.
+      if (cashNow >= fly.cashBefore && (item.tries || 0) < 2) {
+        console.warn(`${APP_TAG}[OCPAY] Payment to ${item.name} did not go through (cash unchanged, no message) — will try once more`);
+        return false;
+      }
+      drop(`could not confirm it (cash ${opMoney(fly.cashBefore)} → ${opMoney(cashNow)}${msg ? ', game: ' + msg : ''}) — check your money log before paying again`);
+      return false;
+    }
+    if (Date.now() < (item.nextAt || 0)) return false;
+    if (!onPage) {
+      item.visits = (item.visits || 0) + 1; save();
+      if (item.visits > 4) { drop('the money page never offered the send form'); return false; }
+      console.log(`${APP_TAG}[OCPAY] Opening the money page to pay ${item.name} ${opMoney(item.amount)}`);
+      safeNav(OCPAY_PATH + '?_=' + Date.now());
+      return true;
+    }
+    const to = document.getElementById('ctl00_main_tbMoneyTo');
+    const amt = document.getElementById('ctl00_main_tbMoneyAmt');
+    const btn = document.getElementById('ctl00_main_btnSendMoney');
+    if (!to || !amt || !btn || btn.disabled) {
+      const ids = [...document.querySelectorAll('input[id],select[id]')].map(e => e.id).filter(Boolean).slice(0, 40).join(', ');
+      console.warn(`${APP_TAG}[OCPAY] No send-money form on ${location.pathname} — inputs here: ${ids || '(none)'}`);
+      item.visits = (item.visits || 0) + 1; item.nextAt = Date.now() + 60000; save();
+      if (item.visits > 4) drop('the money page never offered the send form');
+      return false;
+    }
+    const cashBefore = opCash(document);
+    if (cashBefore === null) return false;
+    if (cashBefore < item.amount) {
+      item.nextAt = Date.now() + 30 * 60000; item.short = (item.short || 0) + 1; save();
+      console.warn(`${APP_TAG}[OCPAY] Only ${opMoney(cashBefore)} in hand — ${item.name} needs ${opMoney(item.amount)}. Trying again in 30 min`);
+      if (item.short >= 6) drop(`only ${opMoney(cashBefore)} in hand`);
+      return false;
+    }
+    [[to, item.name], [amt, String(item.amount)]].forEach(([el, v]) => {
+      el.focus(); el.value = v;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      el.blur();
+    });
+    item.tries = (item.tries || 0) + 1; save();
+    opSet(LS_OCPAY_FLY, { name: item.name, amount: item.amount, cashBefore, at: Date.now() });   // BEFORE the click
+    console.log(`${APP_TAG}[OCPAY] Sending ${opMoney(item.amount)} to ${item.name} (try ${item.tries})`);
+    st.acting = true; st.action = 'ocpay'; GM_setValue('cbActStart', Date.now());
+    btn.click();
+    setTimeout(() => { st.acting = false; st.action = ''; GM_setValue('cbActStart', 0); }, 800);
+    return true;
+  }
+  function ocPayStatus() {
+    const q = opJ(LS_OCPAY_Q, []);
+    if (!q.length) return 'nothing owed';
+    return q.map(i => `${i.name} ${opMoney(i.amount)}${i.nextAt > Date.now() ? ' (waiting for cash)' : ''}`).join(' · ');
+  }
+
   async function checkMail(opts = {}) {
     const staffOnly = !!(opts && opts.staffOnly);
     if (isHalted()) return;
@@ -6459,6 +6738,7 @@ try { (function () {
             console.log(`${APP_TAG}[XP] ${doneKind.toUpperCase()} completion notification (mail ${mailId})`);
             ocDtmBumpNow(doneKind);   // it has finished — its cooldown is on the page now (2000.354)
             try { notePayout(doneKind); } catch(e) { console.warn(APP_TAG, '[XP] payout note failed', e); }
+            if (doneKind === 'oc') { try { ocPayNoteMail(mailId, href); } catch(_){} }   // OC payout (2000.363)
           }
         }
 
@@ -11948,6 +12228,19 @@ try { (function () {
               <input class="jb-input" id="jb-netjoin-from" value="${esc(cfg.netJoinFrom)}" placeholder="name1, name2 (empty = SG Safe list)">
             </div>
             <label class="jb-switch jb-mb" title="Boss and above. When the travel page in your current city offers the airport take-over, click it — at most once per city per hour."><input type="checkbox" id="jb-airport" ${cfg.airportOn?'checked':''}> ✈️ Take over the airport (Boss+)</label>
+            <hr class="jb-sep">
+            <div class="jb-sect-title">Kill search (pre-search)</div>
+            <label class="jb-switch jb-mb" title="Keeps the names below searched on the kill page: starts a search when a name has fewer live searches than you ask for, and renews a find before it runs out. Background requests only — never opens the kill page. Searches cost what the game charges."><input type="checkbox" id="jb-ps-on" ${cfg.preSearchOn?'checked':''}> 🔎 Keep these names searched</label>
+            <div class="jb-mb"><input class="jb-input" id="jb-ps-names" value="${esc(cfg.preSearchNames)}" placeholder="name1, name2, name3"></div>
+            <div class="jb-row jb-mb">
+              <label class="jb-label">Searches per name</label>
+              <input class="jb-input jb-input-sm" type="number" id="jb-ps-qty" value="${cfg.preSearchQty}" min="1" max="3">
+              <label class="jb-label">every</label>
+              <input class="jb-input jb-input-sm" type="number" id="jb-ps-int" value="${cfg.preSearchInt}" min="5" max="60" step="5">
+              <span class="jb-sub">min</span>
+            </div>
+            <div class="jb-row jb-mb"><label class="jb-label">Device</label><select class="jb-input" id="jb-ps-dev" style="flex:1">${psDevOptions()}</select></div>
+            <div class="jb-sub jb-mb" style="color:var(--jb-text-ter);font-size:9px">Extra searches per name are backups if one fails. Dead or unknown names are skipped (checked on the players page first). The device list comes from the kill page — open it once if only "game default" shows. <span id="jb-ps-status"></span></div>
             </div>
             <div class="jb-pane" data-pane="alerts">
             <div class="jb-sect-title">Telegram</div>
@@ -12190,6 +12483,7 @@ try { (function () {
               <input class="jb-input" id="jb-login-pass" type="password" autocomplete="off" value="${esc(LOGIN.pass)}">
             </div>
             <label class="jb-switch jb-mb"><input type="checkbox" id="jb-auto-submit" ${LOGIN.autoSubmit?'checked':''}> Auto-submit</label>
+            <label class="jb-switch jb-mb" title="9 visits to the login page in 10 minutes stops auto-login and alerts you (every 3rd visit first goes round via the home page). Logging in by hand, or Clear on the login page, starts it again."><input type="checkbox" id="jb-login-loopguard" ${GM_getValue('cbLoginLoopGuard', true)?'checked':''}> 🔁 Login loop guard</label>
             <div class="jb-mb">
               <label class="jb-label">CapSolver key (optional — auto-solves captcha; blank = manual)</label>
               <input class="jb-input" id="jb-capsolver-key" type="text" value="${esc(getCapsolverKey())}" placeholder="CAP-… (paid service)">
@@ -12377,6 +12671,10 @@ try { (function () {
               <input class="jb-input" id="jb-oc-explo" value="${esc(st.ocExplo)}" placeholder="Username">
             </div>
             <hr class="jb-sep">
+            <label class="jb-switch jb-mb" title="When the game's OC notification mail names YOU as the leader, send each of the TP, WM and EE named in it the share below, from the money page. Never sent twice: a payment that can't be confirmed stops and tells you."><input type="checkbox" id="jb-ocpay-on" ${cfg.ocPayoutOn?'checked':''}> 💰 Pay the team after my OC</label>
+            <div class="jb-row jb-mb"><label class="jb-label">Each gets</label><input class="jb-input jb-input-sm" type="number" id="jb-ocpay-pct" value="${cfg.ocPayoutPct}" min="1" max="33"><span class="jb-sub">% of the total</span></div>
+            <div class="jb-sub jb-mb" style="color:var(--jb-text-ter);font-size:9px">Owed now: <span id="jb-ocpay-status">${esc(ocPayStatus())}</span></div>
+            <hr class="jb-sep">
             <label class="jb-label">Schedule</label>
             <input class="jb-input jb-mb" type="datetime-local" id="jb-oc-sched" value="${esc(st.ocSched)||''}" style="color-scheme:dark">
             <div class="jb-sub jb-mb">Triggers when time + cooldown both ready. Blank = cooldown only.</div>
@@ -12403,6 +12701,7 @@ try { (function () {
           <div class="jb-modal-body">
             <div class="jb-sub jb-mb">You start the DTM and invite the partner. (Not to be confused with the ribbon's <b>DTM</b>, which accepts invites other people send you, or <b>DTM List</b> on the panel, which advertises you on the list for others to find.)</div>
             <label class="jb-switch jb-mb" title="Instead of always inviting the same person, take someone off the DTM list (ocads.aspx) who is currently online. Falls back to the partner below if nobody suitable is there."><input type="checkbox" id="jb-dtm-autopartner" ${cfg.dtmAutoPartner?'checked':''}> 🎲 Pick an online partner from the DTM list</label>
+            <label class="jb-switch jb-mb" title="On the last DTM page, just before Complete mission: a mission task 'DTM from X to Y' sends it to Y, otherwise to the hot city. Off = the game's default (its first city, the highest bonus)."><input type="checkbox" id="jb-dtm-dest" ${cfg.dtmDestOn?'checked':''}> 🎯 Send it to the mission city / hot city</label>
             <div class="jb-mb">
               <label class="jb-label">Partner <span class="jb-sub" id="jb-dtm-partner-role">${cfg.dtmAutoPartner?'(fallback if the list is empty — may be left blank)':'(always invited)'}</span></label>
               <input class="jb-input" id="jb-dtm-partner" value="${esc(st.dtmPartner)}" placeholder="Username">
@@ -13278,6 +13577,25 @@ try { (function () {
       if (nf) nf.addEventListener('change', e => { cfg.netJoinFrom = e.target.value.trim(); GM_setValue('cbNetJoinFrom', cfg.netJoinFrom); });
       const ap = _shadow.querySelector('#jb-airport');
       if (ap) ap.addEventListener('change', e => { cfg.airportOn = e.target.checked; GM_setValue('cbAirportOn', cfg.airportOn); }); }
+    // 2000.363: pre-search · OC payout · DTM destination · login loop guard
+    { const q = id => _shadow.querySelector(id);
+      const num = (el, key, prop, lo, hi, def) => { if (el) el.addEventListener('change', e => { let v = parseInt(e.target.value, 10); if (!Number.isFinite(v)) v = def; v = Math.min(hi, Math.max(lo, v)); e.target.value = v; cfg[prop] = v; GM_setValue(key, v); }); };
+      const on = q('#jb-ps-on');
+      if (on) on.addEventListener('change', e => { cfg.preSearchOn = e.target.checked; GM_setValue('cbPreSearchOn', cfg.preSearchOn); psPaint(); });
+      const nm = q('#jb-ps-names');
+      if (nm) nm.addEventListener('change', e => { cfg.preSearchNames = e.target.value.trim(); GM_setValue('cbPreSearchNames', cfg.preSearchNames); psPaint(); });
+      num(q('#jb-ps-qty'), 'cbPreSearchQty', 'preSearchQty', 1, 3, 1);
+      num(q('#jb-ps-int'), 'cbPreSearchInt', 'preSearchInt', 5, 60, 10);
+      const dv = q('#jb-ps-dev');
+      if (dv) dv.addEventListener('change', e => { cfg.preSearchDev = e.target.value; GM_setValue('cbPreSearchDev', cfg.preSearchDev); });
+      const op = q('#jb-ocpay-on');
+      if (op) op.addEventListener('change', e => { cfg.ocPayoutOn = e.target.checked; GM_setValue('cbOcPayoutOn', cfg.ocPayoutOn); });
+      num(q('#jb-ocpay-pct'), 'cbOcPayoutPct', 'ocPayoutPct', 1, 33, 25);
+      const dd = q('#jb-dtm-dest');
+      if (dd) dd.addEventListener('change', e => { cfg.dtmDestOn = e.target.checked; GM_setValue('cbDtmDestOn', cfg.dtmDestOn); });
+      const lg = q('#jb-login-loopguard');
+      if (lg) lg.addEventListener('change', e => { GM_setValue('cbLoginLoopGuard', e.target.checked); if (!e.target.checked) ['cbLoginArrivals','cbLoginLoopHalt','cbLoginLoopAlerted'].forEach(k => localStorage.removeItem(k)); });
+      try { psPaint(); } catch(_){} }
     { const sc = _shadow.querySelector('#jb-scrap-chey');
       if (sc) sc.addEventListener('change', e => { cfg.scrapChey = e.target.checked; GM_setValue('cbScrapChey', cfg.scrapChey); }); }
     { const sp = _shadow.querySelector('#jb-scrap-prot');
@@ -17276,6 +17594,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
           snapshotXP('dtm');
           storeDtm({ ready: false, total: 7200, h: 2, m: 0, s: 0, at: Date.now() });
           localStorage.removeItem('cbDtmBuyTries');
+          try { dtmSetDestination(); } catch(e) { console.warn(APP_TAG, '[DTM] destination', e); }   // 2000.363
           formSubmit(compBtn);
           tgMsg('dtmBuy', `✅ <b>DTM Completed</b>\n${st.player||'?'} | 2h cooldown`);
           resetCreateDTM();
@@ -17779,6 +18098,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
 
     // Network invite to accept · airport to take over (2000.362)
     if (!st.inJail && !st.acting) {
+      try { if (ocPayStep()) { schedLoop(4000); return; } } catch(e) { console.warn(APP_TAG, '[OCPAY]', e); }
       try { if (netJoinStep()) { schedLoop(4000); return; } } catch(e) { console.warn(APP_TAG, '[NETJOIN]', e); }
       try { if (airportStep()) { schedLoop(4000); return; } } catch(e) { console.warn(APP_TAG, '[AIRPORT]', e); }
     }
@@ -17843,6 +18163,9 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     try { checkSgAccess(); } catch(_){}
     try { maybeFleetCheckin(); } catch(_){} // fire-and-forget; off by default, see maybeFleetCheckin()
     try { maybeKaySync(); } catch(_){}      // fire-and-forget; off by default, see maybeKaySync()
+    try { ocPayRead(); } catch(_){}         // OC payout: read a queued completion mail (2000.363)
+    try { maybePreSearch(); } catch(_){}    // pre-search (2000.363): background requests only
+    if (preSearchHolding() && !st.acting) { setStatus('🔎 Pre-search running…'); schedLoop(2000); return; }
     try { maybeForceStatRefresh(); } catch(_){}
 
     /* Health. The background path needs no navigation, so it is safe to run even
@@ -18023,6 +18346,351 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
    * Jarvis never opens kill.aspx itself, so every visit is yours. Heal, the
    * staff-mail check and the alert queues still run; a bar on the page shows the
    * time left with "Resume now". */
+  /* === PRE-SEARCH (2000.363, from the reference's tmnPreSearchInit) ===
+   * Keeps the names in Settings → Assets → Kill search searched on kill.aspx.
+   * Every N minutes (5–60, +0–20%) it reads the search results — all pages — and
+   * for each name: fewer live searches ("Searching…" / "Found in…") than the
+   * number asked for → start more; only "Found" rows left and the oldest find
+   * runs out (8h) within one search time → renew. A name is searched at most
+   * once per 15 min. Before spending a search it asks players.aspx whether the
+   * name exists and is alive (cached 6h), so dead or unknown names cost nothing.
+   *
+   * All background requests — it never navigates. While it runs (a few
+   * seconds) the loop waits, because a page change would cut the requests off;
+   * capped at 60s. Never while halted, paused, jailed, on the kill page
+   * yourself (the kill hold returns first), or from a second tab. Search
+   * devices come from the kill page's own list; "game default" leaves it alone. */
+  const LS_PS_STATE = 'cbPreSearchState', LS_PS_RANKS = 'cbPreSearchRanks', LS_PS_DEVS = 'cbPreSearchDevices', LS_PS_LOCK = 'cbPreSearchLock';
+  const PS_NAME_COOLDOWN_MS = 15 * 60000, PS_RANK_TTL_MS = 6 * 3600000, PS_FOUND_TTL_MS = 8 * 3600000;
+  const KILL_PATH = '/authenticated/kill.aspx';
+  let _psBusy = false, _psStart = 0;
+  function psJ(k) { try { return JSON.parse(localStorage.getItem(k) || '{}') || {}; } catch(_) { return {}; } }
+  function psSave(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch(_) {} }
+  function psNames() {
+    const seen = new Set(), out = [];
+    String(cfg.preSearchNames || '').split(/[\r\n,]+/).map(s => s.trim()).filter(Boolean).forEach(n => {
+      const k = n.toLowerCase(); if (!seen.has(k)) { seen.add(k); out.push(n); }
+    });
+    return out;
+  }
+  function psQty() { return Math.min(3, Math.max(1, parseInt(cfg.preSearchQty, 10) || 1)); }
+  // "d-m-yyyy HH:MM:SS" from the results table → ms on the game clock (read as UTC; only differences matter)
+  function psParseDate(str) {
+    const m = String(str || '').match(/(\d{1,2})-(\d{1,2})-(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+    return m ? Date.UTC(+m[3], +m[2] - 1, +m[1], +m[4], +m[5], +(m[6] || 0)) : 0;
+  }
+  function psGameNow(doc, ref) {
+    const el = doc.getElementById('ctl00_userInfo_lblUpdateTime') || document.getElementById('ctl00_userInfo_lblUpdateTime');
+    const c = el && el.textContent.trim().match(/^(\d{1,2}):(\d{2}):(\d{2})$/);
+    const r = psParseDate(ref);
+    if (!c || !r) return 0;
+    let t = r - (r % 86400000) + ((+c[1] * 60 + +c[2]) * 60 + +c[3]) * 1000;
+    if (t < r - 43200000) t += 86400000;
+    return t;
+  }
+  function psPickDev(doc) {
+    const sel = doc.getElementById('ctl00_main_ddlSearchDevices'), v = String(cfg.preSearchDev || '');
+    return (v && sel && [...sel.options].some(o => o.value === v)) ? v : '';
+  }
+  function psCacheDevices(doc) {
+    try {
+      const dd = doc.getElementById('ctl00_main_ddlSearchDevices');
+      if (dd && dd.options.length) localStorage.setItem(LS_PS_DEVS, JSON.stringify([...dd.options].map(o => ({ v: o.value, t: (o.textContent || '').trim() }))));
+    } catch(_) {}
+  }
+  function psRows(doc) {
+    const rows = [];
+    doc.querySelectorAll('#ctl00_main_gvSearchResults tr').forEach(tr => {
+      const td = tr.querySelectorAll('td');
+      if (td.length < 7) return;
+      const link = td[2] && td[2].querySelector('a');
+      if (!link) return;
+      const pid = ((link.getAttribute('href') || '').match(/id=(\d+)/) || [])[1] || '';
+      rows.push({ name: (link.textContent || '').trim(), pid, start: (td[4].textContent || '').trim(), finish: (td[5].textContent || '').trim(), status: (td[6].textContent || '').trim() });
+    });
+    return rows;
+  }
+  function psPages(doc) {
+    const pages = new Set();
+    doc.querySelectorAll('#ctl00_main_gvSearchResults a').forEach(a => { const m = (a.getAttribute('href') || '').match(/Page\$(\d+)/); if (m) pages.add(m[1]); });
+    return [...pages];
+  }
+  const psActive = r => /^Searching/i.test(r.status) || /Found in/i.test(r.status);
+  const psWait = ms => new Promise(r => setTimeout(r, Math.max(ms, 800) + Math.floor(Math.random() * 1200)));
+  function psHidden(doc) {
+    return { __VIEWSTATE: doc.getElementById('__VIEWSTATE')?.value || '', __VIEWSTATEGENERATOR: doc.getElementById('__VIEWSTATEGENERATOR')?.value || '', __EVENTVALIDATION: doc.getElementById('__EVENTVALIDATION')?.value || '' };
+  }
+  async function psDoc(url, body) {
+    if (isHalted()) throw new Error('halted');
+    const opt = { credentials: 'include', cache: 'no-cache' };
+    if (body) { opt.method = 'POST'; opt.headers = { 'Content-Type': 'application/x-www-form-urlencoded' }; opt.body = body; }
+    const r = await fetch(url, opt);
+    const html = await r.text();
+    if (respIsLogin(r.url)) throw new Error('logged out');
+    return new DOMParser().parseFromString(html, 'text/html');
+  }
+  // players.aspx "Find Player": {id, status} on an exact match, {id:'', status:'not found'}, or null on an error.
+  let _psPlayersForm = null;
+  async function psLookup(name) {
+    try {
+      if (!_psPlayersForm) {
+        const pd = await psDoc('/authenticated/players.aspx');
+        const f = pd.querySelector('form');
+        if (!f) return null;
+        _psPlayersForm = new URLSearchParams(new FormData(f)).toString();
+      }
+      const p = new URLSearchParams(_psPlayersForm);
+      p.set('ctl00$main$tbfplr', name); p.set('ctl00$main$ddlRanks', '0'); p.set('ctl00$main$btnFind', 'Find Player');
+      const doc = await psDoc('/authenticated/players.aspx', p);
+      const lbl = doc.getElementById('ctl00_main_lblNumResults');
+      if (!lbl) { _psPlayersForm = null; return null; }
+      for (let node = lbl.nextSibling; node; node = node.nextSibling) {
+        if (node.nodeType === 1 && node.tagName === 'A' && /profile\.aspx\?id=/i.test(node.getAttribute('href') || '')) {
+          const id = ((node.getAttribute('href').match(/id=(\d+)/)) || [])[1] || '';
+          let status = '';
+          for (let sib = node.nextSibling; sib && !(sib.nodeType === 1 && sib.tagName === 'BR'); sib = sib.nextSibling) if (sib.nodeType === 3) status += sib.textContent;
+          if (node.textContent.trim().toLowerCase() === name.toLowerCase()) return { id, status: status.trim() };
+        }
+      }
+      return { id: '', status: 'not found' };
+    } catch(_) { return null; }
+  }
+  function psLog(m) { console.log(`${APP_TAG}[PRESEARCH] ${m}`); }
+  async function maybePreSearch() {
+    if (!cfg.preSearchOn || _psBusy || isHalted() || !tabs.isMaster || st.inJail) return;
+    const names = psNames();
+    if (!names.length) return;
+    const s = psJ(LS_PS_STATE);
+    const now = Date.now();
+    const intMs = Math.max(5, Math.min(60, parseInt(cfg.preSearchInt, 10) || 10)) * 60000;
+    if (now - (s.lastRun || 0) < intMs * (1 + ((s.lastRun || 0) % 1000) / 5000)) return;
+    if (now - (s.lastTry || 0) < 120000) return;                         // a cut-off run waits 2 min, not every tick
+    if (now - (parseInt(localStorage.getItem(LS_PS_LOCK) || '0', 10) || 0) < 120000) return;   // another tab
+    localStorage.setItem(LS_PS_LOCK, String(now));
+    s.lastTry = now; psSave(LS_PS_STATE, s);
+    _psBusy = true; _psStart = now;
+    try {
+      let doc = await psDoc(KILL_PATH);
+      psCacheDevices(doc);
+      if (!doc.getElementById('ctl00_main_tbSearch')) { psLog('no search box on kill.aspx (jail / script check?) — skipping this round'); return; }
+      const rows = psRows(doc);
+      for (const pg of psPages(doc)) {
+        const pdoc = await psDoc(KILL_PATH, new URLSearchParams({ ...psHidden(doc), __EVENTTARGET: 'ctl00$main$gvSearchResults', __EVENTARGUMENT: `Page$${pg}` }));
+        if (!pdoc.getElementById('__VIEWSTATE')) { psLog('paging got a bad page — stopping paging this round'); break; }
+        rows.push(...psRows(pdoc));
+        await psWait(300);
+      }
+      s.lastRun = Date.now(); s.names = s.names || {};
+      const ranks = psJ(LS_PS_RANKS);
+      const searched = [];
+      _psPlayersForm = null;
+      const intervalMs = intMs;
+      for (const name of names) {
+        if (isHalted()) break;
+        const key = name.toLowerCase();
+        const mine = rows.filter(r => r.name.toLowerCase() === key);
+        const found = mine.filter(r => /Found in/i.test(r.status)).sort((a, b) => psParseDate(b.finish) - psParseDate(a.finish))[0];
+        const active = found || mine.find(psActive);
+        const rec = s.names[key] || {};
+        rec.name = name;
+        if (mine[0] && mine[0].pid) rec.pid = mine[0].pid;
+        let renewing = false, topUp = 0;
+        const held = () => Date.now() - (rec.lastSearchAt || 0) < PS_NAME_COOLDOWN_MS;
+        if (active) {
+          rec.status = active.status; rec.finish = active.finish;
+          const srch = mine.find(r => /^Searching/i.test(r.status));
+          const live = mine.filter(psActive).length;
+          if (live < psQty()) {
+            if (held()) { s.names[key] = rec; continue; }
+            topUp = psQty() - live;
+            psLog(`${name}: ${live}/${psQty()} searches live — adding ${topUp}`);
+          } else {
+            if (!found || srch) { s.names[key] = rec; continue; }
+            const exp = psParseDate(found.finish) ? psParseDate(found.finish) + PS_FOUND_TTL_MS : 0;
+            const dur = (s.searchDur || {})[psPickDev(doc) || 'default'] || PS_FOUND_TTL_MS;
+            const gn = psGameNow(doc, found.finish);
+            if (!gn) { psLog(`${name}: no game clock on the page — can't time the renewal`); s.names[key] = rec; continue; }
+            const left = exp - gn;
+            if (!exp || left > dur + intervalMs || held()) { s.names[key] = rec; continue; }
+            renewing = true;
+            psLog(`${name}: find runs out in ${Math.max(0, Math.round(left / 60000))}m, a search takes ${Math.round(dur / 60000)}m — renewing`);
+          }
+        }
+        if (held()) { rec.status = `missing — re-search held (last try ${new Date(rec.lastSearchAt).toLocaleTimeString('en-GB')})`; s.names[key] = rec; continue; }
+        // Dead / unknown check BEFORE spending a search.
+        const prof = ranks[key] || {};
+        const fresh = prof.at && Date.now() - prof.at < PS_RANK_TTL_MS;
+        if (fresh && /dead|banned/i.test(prof.status || '')) { rec.status = 'dead — not searched'; s.names[key] = rec; continue; }
+        if (!rec.pid || !fresh) {
+          const lk = await psLookup(name);
+          await psWait(300);
+          if (lk) {
+            if (lk.id) rec.pid = lk.id;
+            ranks[key] = { status: lk.status, at: Date.now() }; psSave(LS_PS_RANKS, ranks);
+            if (/dead|banned/i.test(lk.status)) { rec.status = 'dead — not searched'; rec.lastSearchAt = Date.now(); s.names[key] = rec; psLog(`${name}: ${lk.status} — not searching`); continue; }
+            if (!lk.id) { rec.status = 'not found — not searched'; rec.lastSearchAt = Date.now(); s.names[key] = rec; psLog(`${name}: not on the players page — not searching`); continue; }
+          }
+        }
+        rec.lastSearchAt = Date.now();
+        rec.status = renewing ? 'renewing…' : 'searching again…';
+        s.names[key] = rec; psSave(LS_PS_STATE, s);
+        const qty = topUp || psQty();
+        const rowF = renewing ? (r => /^Searching/i.test(r.status)) : psActive;
+        const base = mine.filter(rowF).length;
+        let placed = 0, msg = '';
+        for (let n = 0; n < qty; n++) {
+          const form = doc.forms[0];
+          if (!form) break;
+          const fd = new URLSearchParams(new FormData(form));
+          fd.set('ctl00$main$tbSearch', name);
+          const dev = psPickDev(doc);
+          if (dev) fd.set('ctl00$main$ddlSearchDevices', dev);
+          fd.append('ctl00$main$btnStartSearch', 'Start search');
+          const rdoc = await psDoc(KILL_PATH, fd);
+          msg = ((rdoc.getElementById('ctl00_lblMsg')?.textContent || '') + ' ' + (rdoc.getElementById('ctl00_main_lblResult')?.textContent || '')).replace(/\s+/g, ' ').trim();
+          const now2 = psRows(rdoc).filter(r => r.name.toLowerCase() === key).filter(rowF);
+          if (now2.length - base > placed) {
+            placed = now2.length - base; rec.status = now2[0].status; rec.finish = now2[0].finish; if (now2[0].pid) rec.pid = now2[0].pid;
+            const sr = now2.filter(r => /^Searching/i.test(r.status)).sort((a, b) => psParseDate(b.finish) - psParseDate(a.finish))[0];
+            const d = sr && psParseDate(sr.start) ? psParseDate(sr.finish) - psParseDate(sr.start) : 0;
+            if (d > 0) { s.searchDur = s.searchDur || {}; s.searchDur[dev || 'default'] = d; }
+          } else psLog(`${name}: search ${n + 1}/${qty} not added — game said: ${msg ? msg.slice(0, 160) : '(nothing)'}`);
+          if (!rdoc.getElementById('ctl00_main_tbSearch')) break;
+          doc = rdoc;
+          await psWait(600 + Math.floor(Math.random() * 600));
+          if (now2.length - base <= n) break;
+        }
+        if (placed) { searched.push(name); if (qty > 1) rec.status += ` (${placed}/${qty} placed)`; }
+        else rec.status = `search not confirmed${msg ? ': ' + msg.slice(0, 80) : ''}`;
+        psLog(`${name}: ${rec.status}`);
+      }
+      psSave(LS_PS_STATE, s);
+      psLog(searched.length ? `searched: ${searched.join(', ')}` : `checked ${names.length} name(s) — ${names.map(n => `${n}: ${((s.names[n.toLowerCase()] || {}).status || '?').slice(0, 40)}`).join(' | ')}`);
+    } catch(e) {
+      psLog('error: ' + (e && e.message || e));
+    } finally {
+      _psBusy = false;
+      localStorage.removeItem(LS_PS_LOCK);
+      try { psPaint(); } catch(_) {}
+    }
+  }
+  // True while a run should hold the loop (a page change would cut it off).
+  function preSearchHolding() { return _psBusy && Date.now() - _psStart < 60000; }
+  function psStatusLines() {
+    const names = psNames(), s = psJ(LS_PS_STATE);
+    if (!names.length) return ['No names — add them in Settings → Assets → Kill search.'];
+    return names.map(n => `${n}: ${((s.names || {})[n.toLowerCase()] || {}).status || 'not checked yet'}`);
+  }
+  // Status: the Settings readout, and a small box on the kill page.
+  function psPaint() {
+    try {
+      const ro = _shadow && _shadow.querySelector('#jb-ps-status');
+      if (ro) {
+        const s = psJ(LS_PS_STATE);
+        ro.textContent = (cfg.preSearchOn ? '' : '(off) ') + psStatusLines().join(' · ') +
+          (s.lastRun ? ` — last checked ${new Date(s.lastRun).toLocaleTimeString('en-GB')}` : '');
+      }
+      if (!/\/authenticated\/kill\.aspx/i.test(location.pathname)) return;
+      psCacheDevices(document);
+      let el = document.getElementById('jb-presearch');
+      if (!cfg.preSearchOn || isHalted()) { if (el) el.remove(); return; }
+      if (!el) {
+        el = document.createElement('div');
+        el.id = 'jb-presearch';
+        el.style.cssText = 'position:fixed;bottom:52px;right:12px;max-width:340px;z-index:2147483646;background:#1a1a1a;color:#ccc;font:11px monospace;padding:6px 8px;border:1px solid #24c8db;border-radius:6px;white-space:pre-line;';
+        document.documentElement.appendChild(el);
+      }
+      el.textContent = '🔎 Pre-search (Jarvis)\n' + psStatusLines().join('\n');
+    } catch(_) {}
+  }
+
+  /* === DTM DESTINATION (2000.363, from the reference) ===
+   * Set on the commit page, just before Complete mission: a mission task
+   * "DTM from X - … to Y" → Y when we are in X (X otherwise, as the reference
+   * does); else the hot city. Matched by option text, then by the reference's
+   * values (Paris 1 … Toronto 7). Nothing usable → the page's own default (its
+   * first option, the highest bonus), as before. Set without a change event — a
+   * change can post back and reload the page. */
+  const DTM_CITY_VALUE = { 'paris': '1', 'las vegas': '2', 'amsterdam': '3', 'sydney': '4', 'london': '5', 'new york': '6', 'toronto': '7' };
+  function dtmMissionTo() {
+    if (!cfg.missionOn) return null;
+    const m = missionGet();
+    if (!m || m.none || Date.now() - (m.at || 0) > MISSION_STALE_MS) return null;
+    const t = missionNextTask(m);
+    const x = String((t && t.task) || '').match(/DTM.*?\bfrom\s+(.+?)\s+-\s.*?\bto\s+(.+)$/i);
+    if (!x) return null;
+    const find = s => MISSION_CITIES.find(k => String(s).toLowerCase().includes(k.toLowerCase()));
+    const from = find(x[1]), to = find(x[2]);
+    if (!to) return null;
+    return { city: (from && !inCity(from)) ? from : to, task: t.task };
+  }
+  function dtmSetDestination() {
+    if (!cfg.dtmDestOn) return;
+    const sel = document.getElementById('ctl00_main_ddlDTMTargetCity');
+    if (!sel || !sel.options.length) return;
+    const mt = dtmMissionTo();
+    const target = mt ? mt.city : (getHot() || '');
+    const why = mt ? `mission task "${mt.task}"` : 'hot city';
+    const key = Object.keys(DTM_CITY_VALUE).find(k => String(target).toLowerCase().includes(k));
+    const opts = [...sel.options];
+    const opt = key ? (opts.find(o => (o.textContent || '').toLowerCase().includes(key)) || opts.find(o => o.value === DTM_CITY_VALUE[key])) : null;
+    if (!opt) {
+      console.log(`${APP_TAG}[DTM] Destination: ${target || 'no hot city known'} not in the list (${why}) — keeping ${(sel.options[sel.selectedIndex] || {}).text || 'the default'}`);
+      return;
+    }
+    sel.value = opt.value;
+    console.log(`${APP_TAG}[DTM] Destination: ${(opt.textContent || '').trim()} (${why})`);
+  }
+
+  /* === SOFT-BAN BANNER (2000.363, from the reference) ===
+   * While a parsed soft-ban expiry is running: a red bar at the top with the
+   * time left and a [clear] button. Clear lifts the pause now and remembers that
+   * expiry (cbSoftBanCleared), so the same message still on screen does not
+   * re-impose it; a NEW ban message (a different expiry) still pauses. */
+  function softBanBar() {
+    const paint = () => {
+      try {
+        const left = softBanRemainingMs();
+        let el = document.getElementById('jb-softban');
+        if (left <= 0 || isHalted()) { if (el) el.remove(); return; }
+        const until = parseInt(GM_getValue(LS_SOFTBAN_UNTIL, 0) || 0, 10);
+        if (!el) {
+          el = document.createElement('div');
+          el.id = 'jb-softban';
+          el.style.cssText = 'position:fixed;top:8px;left:0;right:0;margin:0 auto;width:max-content;max-width:95vw;z-index:2147483646;background:#7f0000;color:#fff;font:bold 13px monospace;padding:6px 10px;border:1px solid #ff5252;border-radius:6px;display:flex;align-items:center;gap:10px;';
+          const t = document.createElement('span');
+          const b = document.createElement('button');
+          b.textContent = '[clear]';
+          b.title = 'Lift the soft-ban pause now. Jarvis starts again straight away.';
+          b.style.cssText = 'background:#333;color:#fff;border:1px solid #999;border-radius:4px;padding:2px 8px;font:bold 11px monospace;cursor:pointer;';
+          b.addEventListener('click', () => {
+            const u = parseInt(GM_getValue(LS_SOFTBAN_UNTIL, 0) || 0, 10);
+            GM_setValue('cbSoftBanCleared', u);
+            GM_setValue(LS_SOFTBAN_UNTIL, 0);
+            paused = false; _pauseWhy = '';
+            el.remove();
+            console.warn(`${APP_TAG}[ANTIBOT] Soft-ban pause cleared by hand`);
+            setStatus('▶ Soft-ban pause cleared');
+          });
+          el.appendChild(t); el.appendChild(b);
+          document.documentElement.appendChild(el);
+        }
+        const s = Math.ceil(left / 1000);
+        const hms = `${Math.floor(s / 3600)}:${String(Math.floor(s % 3600 / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+        const at = until ? new Date(until).toLocaleTimeString('en-GB', { timeZone: 'Europe/Amsterdam', hour: '2-digit', minute: '2-digit' }) : '?';
+        el.firstChild.textContent = `🚨 Soft ban — ${hms} left (until ${at} Amsterdam) · Jarvis paused`;
+      } catch(_) {}
+    };
+    paint();
+    setInterval(paint, 1000);
+  }
+
+  function psDevOptions() {
+    let devs = []; try { devs = JSON.parse(localStorage.getItem(LS_PS_DEVS) || '[]'); } catch(_) {}
+    const cur = String(cfg.preSearchDev || '');
+    return '<option value="">(game default)</option>' + (Array.isArray(devs) ? devs : []).map(d => `<option value="${esc(d.v)}" ${d.v === cur ? 'selected' : ''}>${esc(d.t)}</option>`).join('');
+  }
+
   const LS_KILL_HOLD = 'cbKillHoldUntil';
   const KILL_HOLD_MS = 10 * 60 * 1000;
   function killHoldUntil() { return parseInt(localStorage.getItem(LS_KILL_HOLD) || '0', 10) || 0; }
@@ -18101,6 +18769,8 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     try { cheyLearnFromOc(); } catch(_){}
     buildUI();
     try { killHoldBar(); } catch(_){}
+    try { softBanBar(); } catch(_){}   // 2000.363
+    try { psPaint(); } catch(_){}
     try { localStorage.setItem('cbDiagLastLoad', JSON.stringify({ t: Date.now(), u: (location.pathname + location.search).replace(/[?&]_?=?\d{10,}/g, '').slice(0, 120) })); } catch(_){}
     try { updateXpUI(); } catch(_){} // paint saved XP/rank straight away so it doesn't blank on load
 
