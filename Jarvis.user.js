@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.369
+// @version      2000.370
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.369
+/*  Jarvis Bot 2000.370
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -442,7 +442,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.369';
+  const APP_VERSION = '2000.370';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -3081,12 +3081,15 @@ try { (function () {
   // same check isn't queued twice while still pending.
   // `only` ({tg,nt,dc}) limits the channels — used by the mod message test ALONE
   // (2000.358). Real ban-risk alerts pass nothing and go everywhere.
+  // How many quick copies (Settings → Alerts, 2000.370). Was a fixed 5; the user
+  // asked for 2 on 2026-12-26. The slower reminders are separate and unchanged.
+  function critCopies() { const n = parseInt(GM_getValue('cbCritCopies', 2), 10); return n >= 1 && n <= 5 ? n : 2; }
   function queueCriticalAlert(key, msg, burst=5, gapMs=2000, followups=10, followupGapMs=180000, only=null) {
     const q = _loadCrit();
     if (q.some(a => a.key === key)) return; // already pending
     q.push({
       key, msg,
-      remaining: Math.max(1, Math.min(10, burst)),
+      remaining: Math.max(1, Math.min(critCopies(), burst)),
       gapMs,
       followups: Math.max(0, followups),
       followupGapMs, only,
@@ -4392,7 +4395,7 @@ try { (function () {
   function sendTestPlayerAlert(mailId, sender, subject) {
     queueCriticalAlert('testplayer:' + mailId,
       `🧪 <b>TEST PLAYER MAIL — not staff</b>\n${st.player||'?'} | ${fmtDate()}\nFrom: <b>${esc(sender)}</b> | ${esc(subject)}`,
-      5, 2000, 2, 180000, { tg: true, nt: true, dc: false });
+      5, 2000, 0, 180000, { tg: true, nt: true, dc: false });   // a test: no reminders (2000.370)
   }
 
   function sendScriptTestAlert(mailId, sender, subject) {
@@ -4584,7 +4587,7 @@ try { (function () {
       `🧪 <b>THIS IS A TEST — not a real script check</b>\n${st.player||'?'} | ${fmtDate()}\nFrom: ${esc(sender)} (simulated) | ${esc(subject)}\n` +
       `Nothing to answer. Found ${secs}s after it arrived (${esc(how)}).`,
       use.tg ? 5 : 1, 2000, 0, 180000, use);
-    const via = MODTEST_CH.filter(([k]) => use[k]).map(([k, n]) => k === 'tg' ? n + ' ×5' : n).join(', ');
+    const via = MODTEST_CH.filter(([k]) => use[k]).map(([k, n]) => k === 'tg' ? n + ' ×' + critCopies() : n).join(', ');
     modTestFinish(t, true, `Found ${secs}s after it arrived (${how}). Alert sent to: ${via}. Check it reached you.`);
   }
 
@@ -7389,7 +7392,7 @@ try { (function () {
           if (!critAlertsOn() || !wants) {
             if (seenOnce('staffmailoff', mailId, 30))
               console.warn(`${APP_TAG}[MAIL] mail ${mailId} from ${sender} ("${subject}") looks like STAFF / a script test, but NO alert is sent: ` +
-                (!critAlertsOn() ? 'Telegram and NTFY are both off' : stSubj ? '"Script test" is off' : '"Staff mail 5x" is off'));
+                (!critAlertsOn() ? 'Telegram and NTFY are both off' : stSubj ? '"Script test" is off' : '"Staff mail" is off'));
           } else {
             // Remember it so the next poll stays quiet. Never the test row: its id is
             // the one the next real mail will have.
@@ -7398,7 +7401,7 @@ try { (function () {
             if (isOlderThan(ts, STAFF_MAIL_MAX_AGE)) {
               console.warn(`${APP_TAG}[MAIL] staff mail ${mailId} from ${sender} is over ${STAFF_MAIL_MAX_AGE/3600000}h old — not alerted`);
             } else if (stSubj) {
-              console.log(`${APP_TAG}[MAIL] SCRIPT TEST mail ${mailId} from ${sender} ("${subject}") — alerting 5×`);
+              console.log(`${APP_TAG}[MAIL] SCRIPT TEST mail ${mailId} from ${sender} ("${subject}") — alerting ×${critCopies()}`);
               if (isTest) modTestAlert(sender, subject);
               else {
                 ntReplyOpen('scriptcheck:' + mailId, mailId, href, sender, subject);   // before the alert: it carries the button
@@ -7409,7 +7412,7 @@ try { (function () {
             } else if (isTest) {
               // Not seen as a script test: reported as FAILED below, never sent as a real STAFF MAIL.
             } else {
-              console.log(`${APP_TAG}[MAIL] STAFF mail ${mailId} from ${sender} ("${subject}")${isFromStaff ? ' [staff id]' : ''} — alerting 5×`);
+              console.log(`${APP_TAG}[MAIL] STAFF mail ${mailId} from ${sender} ("${subject}")${isFromStaff ? ' [staff id]' : ''} — alerting ×${critCopies()}`);
               /* QUEUE FIRST, fetch the body AFTER (2000.350). The mail is
                * already marked handled above, and this used to `await fetchMailBody`
                * BEFORE queuing — Jarvis navigates every few seconds, so a page
@@ -13137,9 +13140,10 @@ try { (function () {
             <div class="jb-grid jb-mb">
               <label class="jb-switch"><input type="checkbox" id="jb-tg-captcha" ${tg.captcha?'checked':''}> Script Check</label>
               <label class="jb-switch"><input type="checkbox" id="jb-tg-msgs" ${tg.messages?'checked':''}> Messages</label>
-              <label class="jb-switch"><input type="checkbox" id="jb-tg-st" ${tg.scriptTest?'checked':''}> Script test 5x</label>
-              <label class="jb-switch"><input type="checkbox" id="jb-tg-staff" ${tg.staffMail?'checked':''}> Staff mail 5x</label>
+              <label class="jb-switch"><input type="checkbox" id="jb-tg-st" ${tg.scriptTest?'checked':''}> Script test</label>
+              <label class="jb-switch"><input type="checkbox" id="jb-tg-staff" ${tg.staffMail?'checked':''}> Staff mail</label>
               <label class="jb-switch"><input type="checkbox" id="jb-tg-sql" ${tg.sqlCheck?'checked':''}> Staff check page</label>
+              <label class="jb-switch" title="How many times the same alert is sent to Telegram straight away. Reminders every 3 minutes still follow until it is dealt with.">Copies of each check alert <select class="jb-input" id="jb-crit-copies" style="width:auto;margin-left:4px">${[1,2,3,4,5].map(n => `<option value="${n}"${n === critCopies() ? ' selected' : ''}>${n}</option>`).join('')}</select></label>
               <label class="jb-switch"><input type="checkbox" id="jb-tg-logout" ${tg.logout?'checked':''}> Logout</label>
             </div>
             <button class="jb-btn" id="jb-tg-test">Test Connection</button>
@@ -14656,6 +14660,7 @@ try { (function () {
     _shadow.querySelector('#jb-tg-msgs').addEventListener('change', e => { tg.messages = e.target.checked; saveTg(); });
     _shadow.querySelector('#jb-tg-st').addEventListener('change', e => { tg.scriptTest = e.target.checked; saveTg(); });
     _shadow.querySelector('#jb-tg-staff').addEventListener('change', e => { tg.staffMail = e.target.checked; saveTg(); });
+    _shadow.querySelector('#jb-crit-copies').addEventListener('change', e => GM_setValue('cbCritCopies', parseInt(e.target.value, 10) || 2));
     _shadow.querySelector('#jb-tg-sql').addEventListener('change', e => { tg.sqlCheck = e.target.checked; saveTg(); });
     _shadow.querySelector('#jb-tg-logout').addEventListener('change', e => { tg.logout = e.target.checked; saveTg(); });
     { const mi = _shadow.querySelector('#jb-msg-int');
