@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.363
+// @version      2000.364
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.363
+/*  Jarvis Bot 2000.364
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -287,7 +287,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.363';
+  const APP_VERSION = '2000.364';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -12240,7 +12240,7 @@ try { (function () {
               <span class="jb-sub">min</span>
             </div>
             <div class="jb-row jb-mb"><label class="jb-label">Device</label><select class="jb-input" id="jb-ps-dev" style="flex:1">${psDevOptions()}</select></div>
-            <div class="jb-sub jb-mb" style="color:var(--jb-text-ter);font-size:9px">Extra searches per name are backups if one fails. Dead or unknown names are skipped (checked on the players page first). The device list comes from the kill page — open it once if only "game default" shows. <span id="jb-ps-status"></span></div>
+            <div class="jb-sub jb-mb" style="color:var(--jb-text-ter);font-size:9px">Extra searches per name are backups if one fails. Dead or unknown names are skipped (checked on the players page first). Device: Cheapest picks the lowest price on the kill page's list; the full list appears here after the kill page has been opened once (or after the first check). <span id="jb-ps-status"></span></div>
             </div>
             <div class="jb-pane" data-pane="alerts">
             <div class="jb-sect-title">Telegram</div>
@@ -18388,9 +18388,38 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     if (t < r - 43200000) t += 86400000;
     return t;
   }
+  /* Search device (2000.364): '' = CHEAPEST (the default), '__game' = leave the
+   * page's own choice, anything else = that device. Cheapest = the lowest price
+   * in the option text — a $ amount, else a credits figure. We have not seen
+   * the live list, so when no price can be read it keeps the game's choice and
+   * logs the options once (send that line). A chosen device that is no longer
+   * offered falls back to the cheapest. */
+  function psPrice(t) {
+    const txt = String(t || '');
+    let m = txt.match(/\$\s*([\d][\d,.]*)\s*([km])?\b/i);
+    if (m) { let n = parseFloat(m[1].replace(/,/g, '')); if (m[2]) n *= /k/i.test(m[2]) ? 1e3 : 1e6; return Number.isFinite(n) ? { cur: '$', n } : null; }
+    m = txt.match(/([\d][\d,.]*)\s*credits?\b/i);
+    if (m) { const n = parseFloat(m[1].replace(/,/g, '')); return Number.isFinite(n) ? { cur: 'cr', n } : null; }
+    return null;
+  }
+  function psCheapest(opts) {   // opts: [{v, t}]
+    const priced = opts.map(o => ({ v: o.v, t: o.t, p: psPrice(o.t) })).filter(o => o.v !== '' && o.p);
+    const pool = priced.some(o => o.p.cur === '$') ? priced.filter(o => o.p.cur === '$') : priced;
+    return pool.sort((a, b) => a.p.n - b.p.n)[0] || null;
+  }
   function psPickDev(doc) {
     const sel = doc.getElementById('ctl00_main_ddlSearchDevices'), v = String(cfg.preSearchDev || '');
-    return (v && sel && [...sel.options].some(o => o.value === v)) ? v : '';
+    if (!sel || v === '__game') return '';
+    const opts = [...sel.options].filter(o => !o.disabled).map(o => ({ v: o.value, t: (o.textContent || '').trim() }));
+    if (v && opts.some(o => o.v === v)) return v;
+    const c = psCheapest(opts);
+    if (c) return c.v;
+    const sig = opts.map(o => o.t).join(' | ');
+    if (localStorage.getItem('cbPreSearchNoPrice') !== sig) {
+      localStorage.setItem('cbPreSearchNoPrice', sig);
+      console.warn(`${APP_TAG}[PRESEARCH] Could not read prices from the search devices — keeping the game's choice. Options: ${sig}`);
+    }
+    return '';
   }
   function psCacheDevices(doc) {
     try {
@@ -18688,7 +18717,11 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
   function psDevOptions() {
     let devs = []; try { devs = JSON.parse(localStorage.getItem(LS_PS_DEVS) || '[]'); } catch(_) {}
     const cur = String(cfg.preSearchDev || '');
-    return '<option value="">(game default)</option>' + (Array.isArray(devs) ? devs : []).map(d => `<option value="${esc(d.v)}" ${d.v === cur ? 'selected' : ''}>${esc(d.t)}</option>`).join('');
+    const list = Array.isArray(devs) ? devs : [];
+    const c = psCheapest(list);
+    return `<option value="" ${cur === '' ? 'selected' : ''}>Cheapest${c ? ' — ' + esc(c.t) : ''}</option>` +
+      `<option value="__game" ${cur === '__game' ? 'selected' : ''}>Game default</option>` +
+      list.map(d => `<option value="${esc(d.v)}" ${d.v === cur ? 'selected' : ''}>${esc(d.t)}</option>`).join('');
   }
 
   const LS_KILL_HOLD = 'cbKillHoldUntil';
