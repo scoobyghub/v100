@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.368
+// @version      2000.369
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.368
+/*  Jarvis Bot 2000.369
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -442,7 +442,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.368';
+  const APP_VERSION = '2000.369';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -2418,7 +2418,8 @@ try { (function () {
     q.push({ id: Date.now() + '_' + Math.random().toString(36).slice(2, 7), dest: 'nt',
              payload: { topic: String(ntfy.topic).trim(), title: String(title || APP_NAME).slice(0, 200),
                         message: String(message || '').slice(0, 3000), priority: priority || 3, tags: tags || [],
-                        ...(actions && actions.length ? { actions } : {}) },
+                        // `click`: the Android app COPIES a tapped message unless it has a link (2000.369)
+                        ...(actions && actions.length ? { actions, click: actions[0].url } : {}) },
              attempts: 0, nextAt: 0, crit: !!critical, sentAt: 0 });
     _capTgQ(q, 50);
     _saveTgQ(q);
@@ -2467,7 +2468,7 @@ try { (function () {
   const NT_REPLY_TTL = 12 * 3600000;        // ntfy.sh keeps messages 12h
   const NT_REPLY_MAX = 1000;
   const NT_BODY_TRIES = 6;
-  function ntReplyHow() { return `Tap Reply, type your answer and send it. Jarvis sends exactly what you type, from ${st.player || 'this player'} only, then tells you it went. No ✅ within 2 minutes = not sent, answer in the game.`; }
+  function ntReplyHow() { return `Tap this message (or its Reply button), type your answer in the box at the bottom of the page that opens, and send it. Jarvis sends exactly what you type, from ${st.player || 'this player'} only, then tells you it went. No ✅ within 2 minutes = not sent, answer in the game.`; }
   let _ntReplySending = 0, _ntReplyBusy = false, _ntOutLive = '';
   function _ntLoad(k) { try { const a = JSON.parse(localStorage.getItem(k) || '[]'); return Array.isArray(a) ? a : []; } catch(_) { return []; } }
   function _ntSave(k, a) { try { localStorage.setItem(k, JSON.stringify(a)); } catch(_) {} }
@@ -13201,7 +13202,7 @@ try { (function () {
               <label class="jb-label">Test player id (their mails alert you like staff mail)</label>
               <input class="jb-input" id="jb-nt-testid" value="${esc(ntfy.testIds)}" placeholder="409 · blank = off" autocomplete="off">
               <div class="jb-sub" id="jb-nt-reply-state" style="font-size:9px"></div>
-              <div class="jb-sub" style="color:var(--jb-text-ter);font-size:9px;margin-top:4px">The push gets a <b>Reply</b> button. Type your answer there and Jarvis sends <b>exactly what you type</b> to whoever wrote, then tells you ✅ or ❌. It never writes an answer itself. The browser must be open and signed in. A check shown <b>on the game page</b> or one with a captcha still has to be answered in the game. <b>To test:</b> put a friend's id above, have them mail you, and reply from the phone. Clear the box afterwards.</div>
+              <div class="jb-sub" style="color:var(--jb-text-ter);font-size:9px;margin-top:4px"><b>Tap the message</b> (or its Reply button) and a page opens; type your answer in the box at the bottom. Don't type it in your alert topic: Jarvis does not read that. Jarvis sends <b>exactly what you type</b> to whoever wrote, then tells you ✅ or ❌. It never writes an answer itself. The browser must be open and signed in. A check shown <b>on the game page</b> or one with a captcha still has to be answered in the game. <b>To test:</b> put a friend's id above, have them mail you, and reply from the phone. Clear the box afterwards.</div>
             </div>
             <button class="jb-btn" id="jb-nt-test">Test NTFY</button>
             <div class="jb-sub jb-mb" style="color:var(--jb-text-ter);font-size:9px;margin-top:6px">Only <b>ban-risk</b> alerts go here: script tests, staff mail (any mail from ids 1–8), the on-screen staff check and anti-bot messages. One <b>urgent</b> push when it arrives, then a reminder every ~3 min until it is cleared. Nothing else, so the phone only rings when something needs answering.<br>Install the ntfy app, tap <b>+</b> and subscribe to the same topic. <b>Anyone who knows a topic name can read it</b> — use Generate. Each device has its own setting: one topic for all your players is fine (each push names the player), or give each its own.<br>Sends while Jarvis is stopped, like Telegram.</div>
