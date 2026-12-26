@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.364
+// @version      2000.365
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.364
+/*  Jarvis Bot 2000.365
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -287,7 +287,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.364';
+  const APP_VERSION = '2000.365';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -1606,6 +1606,9 @@ try { (function () {
     // Health lockout (2000.362, from 4.20.324): hold actions while hurt, up to N min.
     healthLockOn: GM_getValue('cbHealthLockOn', true),
     healthLockMin: GM_getValue('cbHealthLockMin', 10),
+    // Heal credit floor (2000.365, as 4.20.324's tmnHealCreditFloor): no heal
+    // buys while credits are at or below this. 0 = stop only when out (< 10).
+    healCreditFloor: GM_getValue('cbHealCreditFloor', 0),
     // Smart action picking: crime by success %, booze by rank carry limit.
     smartPick:    GM_getValue('cbSmartPick', false),
     // DTM partner kick: drop a partner who never accepts / sits offline.
@@ -10067,7 +10070,20 @@ try { (function () {
     return Number.isFinite(n) ? n : null;
   }
 
-  async function bgHeal(target) {
+  /* === HEAL CREDIT FLOOR (2000.365, as 4.20.324) ===
+   * cfg.healCreditFloor: no heal is bought while credits are at or below it, so
+   * healing can't eat credits you are keeping for something else. 0 = the old
+   * rule only (stop below 10). Applies to every automatic heal — the normal
+   * one, Hold HQ, the shot retreat; only the Settings "Heal now" button ignores
+   * it. Reaching it backs heals off 10 min (cbHealFloorUntil): the status bar
+   * is frozen until the next page load and would otherwise re-try every gap. */
+  const HEAL_FLOOR_BACKOFF_MS = 10 * 60 * 1000;
+  function healFloor() { return Math.max(0, parseInt(cfg.healCreditFloor, 10) || 0); }
+  function healFloorHit(cr) { const f = healFloor(); return f > 0 && cr !== null && cr <= f; }
+  function healFloorBackoff() { return Date.now() < (parseInt(GM_getValue('cbHealFloorUntil', 0) || 0, 10) || 0); }
+
+  async function bgHeal(target, opts) {
+    const ignoreFloor = !!(opts && opts.ignoreFloor);
     if (isHalted()) return false;
     if (_healActive) return false;
     _healActive = true;
@@ -10087,6 +10103,11 @@ try { (function () {
 
         const cr = _healCreditsOf(k.doc);
         if (cr !== null && cr < 10) { console.log(APP_TAG, '[HEAL] Out of credits — stopping'); break; }
+        if (!ignoreFloor && healFloorHit(cr)) {
+          GM_setValue('cbHealFloorUntil', Date.now() + HEAL_FLOOR_BACKOFF_MS);
+          console.log(`${APP_TAG}[HEAL] Credits ${cr} at/below the floor of ${healFloor()} (${hp === null ? '?' : hp}%) — stopping, no heals for 10 min`);
+          break;
+        }
 
         const p = new URLSearchParams();
         p.append('__VIEWSTATE', k.vs);
@@ -10144,6 +10165,13 @@ try { (function () {
       if (GM_getValue('cbHealthLockSince', 0)) { GM_setValue('cbHealthLockSince', 0); console.log(`${APP_TAG}[HEALTH] ${hp}% — lockout over, actions resume`); }
       return false;
     }
+    /* At the heal credit floor no heal will be bought, so holding actions only
+     * wastes the lockout's minutes. Carry on hurt, as when the cap runs out. */
+    { const crNow = getCredits();
+      if (healFloorBackoff() || (crNow > 0 && healFloorHit(crNow))) {
+        if (GM_getValue('cbHealthLockSince', 0)) { GM_setValue('cbHealthLockSince', 0); console.log(`${APP_TAG}[HEALTH] ${hp}% but credits are at the heal floor — not holding actions`); }
+        return false;
+      } }
     let since = parseInt(GM_getValue('cbHealthLockSince', 0) || 0, 10);
     if (!since) { since = now; GM_setValue('cbHealthLockSince', since); console.log(`${APP_TAG}[HEALTH] ${hp}% < ${want}% — holding actions until healed (max ${cfg.healthLockMin}m)`); }
     const capMs = Math.max(1, parseInt(cfg.healthLockMin, 10) || 10) * 60000;
@@ -10190,6 +10218,15 @@ try { (function () {
    * Skip the cycle instead, and say so at most once every ten minutes. */
   function healAffordable() {
     const cr = getCredits();
+    if (healFloorBackoff()) return false;   // bgHeal just stopped at the floor
+    if (cr > 0 && healFloorHit(cr)) {
+      const last = parseInt(GM_getValue('cbHealBrokeLog', 0) || 0, 10);
+      if (Date.now() - last > 600000) {
+        GM_setValue('cbHealBrokeLog', Date.now());
+        console.warn(`${APP_TAG}[HEAL] ${cr} credits — at/below your heal floor of ${healFloor()}. Not healing.`);
+      }
+      return false;
+    }
     if (cr > 0 && cr < 10) {
       const last = parseInt(GM_getValue('cbHealBrokeLog', 0) || 0, 10);
       if (Date.now() - last > 600000) {
@@ -12161,6 +12198,11 @@ try { (function () {
               <label class="jb-label">max min:</label>
               <input class="jb-input jb-input-sm" type="number" id="jb-heallock-min" value="${cfg.healthLockMin}" min="1" max="60">
             </div>
+            <div class="jb-row" title="No heal is bought while your credits are at or below this — keeps credits for other things. 0 = only stop when you run out. Applies to every automatic heal (Hold HQ and the shot retreat too); the Heal now button ignores it.">
+              <label class="jb-label">Keep credits:</label>
+              <input class="jb-input jb-input-sm" type="number" id="jb-heal-floor" value="${cfg.healCreditFloor}" min="0" max="1000000">
+              <span class="jb-sub">no heals at or below this (0 = off)</span>
+            </div>
             <div class="jb-row jb-mb">
               <button class="jb-btn jb-btn-outline" id="jb-heal-now" style="padding:2px 8px;font-size:10px">Heal now</button>
               <span class="jb-sub" id="jb-heal-status">Buys repeatedly until Target %, or credits run out.</span>
@@ -13545,6 +13587,13 @@ try { (function () {
       if (hl) hl.addEventListener('change', e => { cfg.healthLockOn = e.target.checked; GM_setValue('cbHealthLockOn', cfg.healthLockOn); if (!cfg.healthLockOn) GM_setValue('cbHealthLockSince', 0); });
       const hm = _shadow.querySelector('#jb-heallock-min');
       if (hm) hm.addEventListener('change', e => { const n = Math.max(1, Math.min(60, parseInt(e.target.value, 10) || 10)); e.target.value = n; cfg.healthLockMin = n; GM_setValue('cbHealthLockMin', n); }); }
+    // --- Heal credit floor (2000.365) ---
+    { const hf = _shadow.querySelector('#jb-heal-floor');
+      if (hf) hf.addEventListener('change', e => {
+        const n = Math.max(0, Math.min(1000000, parseInt(e.target.value, 10) || 0));
+        e.target.value = n; cfg.healCreditFloor = n; GM_setValue('cbHealCreditFloor', n);
+        GM_setValue('cbHealFloorUntil', 0);   // a changed floor applies straight away
+      }); }
     // --- Background heal ---
     { const bh = _shadow.querySelector('#jb-bgheal');
       if (bh) bh.addEventListener('change', e => {
@@ -13560,7 +13609,7 @@ try { (function () {
       if (hn) hn.addEventListener('click', async () => {
         const s = _shadow.querySelector('#jb-heal-status');
         if (s) s.textContent = 'Healing…';
-        const did = await bgHeal(cfg.targetHealth || 100);
+        const did = await bgHeal(cfg.targetHealth || 100, { ignoreFloor: true });   // a press is a deliberate spend
         if (s) s.textContent = did ? 'Done — check the status bar.' : 'Nothing bought (already full, or no credits).';
       }); }
 
