@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.366
+// @version      2000.367
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.366
+/*  Jarvis Bot 2000.367
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -442,7 +442,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.366';
+  const APP_VERSION = '2000.367';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -2108,7 +2108,9 @@ try { (function () {
     topic:     GM_getValue('cbNtTopic', ''),
     token:     GM_getValue('cbNtToken', ''),
     modOnline: GM_getValue('cbNtModOnline', false),
-    httpErr:   GM_getValue('cbNtHttpErr', true)     // 2000.362 — game server errors
+    httpErr:   GM_getValue('cbNtHttpErr', true),    // 2000.362 — game server errors
+    reply:     GM_getValue('cbNtReply', false),     // 2000.367 — answer a staff mail from the phone
+    testIds:   GM_getValue('cbNtTestIds', '')       // 2000.367 — player id(s) treated as staff, for testing
   };
   function saveNtfy() {
     GM_setValue('cbNtEnabled', ntfy.enabled);
@@ -2117,6 +2119,8 @@ try { (function () {
     GM_setValue('cbNtToken', ntfy.token);
     GM_setValue('cbNtModOnline', ntfy.modOnline);
     GM_setValue('cbNtHttpErr', ntfy.httpErr);
+    GM_setValue('cbNtReply', ntfy.reply);
+    GM_setValue('cbNtTestIds', ntfy.testIds);
   }
   /* ONLY A REAL ntfy ACCESS TOKEN IS EVER SENT (2000.352).
    * 351's token box was type="password", and Chrome ignores autocomplete="off"
@@ -2408,12 +2412,13 @@ try { (function () {
   /* Queue an ntfy push (2000.351). `critical` = at-least-once, like Telegram's
    * check alerts. JSON publishing to the server root, because a Title HEADER
    * cannot carry emoji/UTF-8 reliably. */
-  function sendNtfy(title, message, priority, tags, critical) {
+  function sendNtfy(title, message, priority, tags, critical, actions) {
     if (!ntfyConfigured()) return;
     const q = _loadTgQ();
     q.push({ id: Date.now() + '_' + Math.random().toString(36).slice(2, 7), dest: 'nt',
              payload: { topic: String(ntfy.topic).trim(), title: String(title || APP_NAME).slice(0, 200),
-                        message: String(message || '').slice(0, 3000), priority: priority || 3, tags: tags || [] },
+                        message: String(message || '').slice(0, 3000), priority: priority || 3, tags: tags || [],
+                        ...(actions && actions.length ? { actions } : {}) },
              attempts: 0, nextAt: 0, crit: !!critical, sentAt: 0 });
     _capTgQ(q, 50);
     _saveTgQ(q);
@@ -2429,9 +2434,218 @@ try { (function () {
       sendNtfy(`🧪 ${kind} — ${st.player || '?'}`, ntfyText(msg), 5, ['test_tube'], true);
       return;
     }
-    sendNtfy(`🚨 ${kind}${followup ? ' (reminder)' : ''} — ${st.player || '?'}`,
-             `${ntfyText(msg)}\n\nAnswer it in the game. Jarvis never answers a check for you.`,
-             5, ['rotating_light'], true);
+    const c = ntReplyFor(key);
+    const test = String(key).startsWith('testplayer:');
+    sendNtfy(`${test ? '🧪 TEST PLAYER MAIL' : '🚨 ' + kind}${followup ? ' (reminder)' : ''} — ${st.player || '?'}`,
+             `${ntfyText(msg)}\n\n${c ? NT_REPLY_HOW : 'Answer it in the game. Jarvis never answers a check for you.'}`,
+             5, [test ? 'test_tube' : 'rotating_light'], true, ntReplyActions(c));
+  }
+
+  /* === REPLY FROM THE PHONE (2000.367) ===
+   * User, 2026-12-26: "If a script check comes to my phone on ntfy could I reply
+   * by it … let me add a test user id". THE PERSON ANSWERS — Jarvis only carries
+   * the words. It never writes, suggests or changes an answer (§6).
+   *
+   *   · Each staff / script-test mail gets its OWN ntfy topic: this install's
+   *     random secret + the mail id. The push has a Reply button that opens it.
+   *     One topic per mail means an answer can only go to whoever sent THAT mail,
+   *     even with two waiting, and players sharing an alert topic can't mix.
+   *   · Whatever is typed there is sent as a game mail to that sender. Topic names
+   *     are the only key, so the secret is long, random and never shown.
+   *   · Looked for on the critical pump (all pages, paused, breaks and while
+   *     stopped): the lookup goes to ntfy, not the game.
+   *   · NEVER SENT TWICE. The answer is stored first, and marked 'posted' before
+   *     the POST; a page that dies mid-POST reports "not confirmed" and stops.
+   *   · Sends while STOPPED too: it is the person answering, exactly as if they
+   *     typed it in the game, and being stopped is the usual response to a check.
+   *   · A check shown on the game page itself (sqlcheck) has no mail to reply to,
+   *     and neither has a captcha: those still need answering in the game.
+   * Form ids (mailbox.aspx?p=s, tbSendTo/tbSubject/tbMessage/btnSend) are from
+   * 4.20.324's boardSendMail. */
+  const LS_NT_REPLY = 'cbNtReplies';        // open mails: {key, mid, topic, to, subj, href, at, test, body, tries, seen[], next}
+  const LS_NT_OUT   = 'cbNtReplyOut';       // answers: {id, key, to, subj, text, st: new|posted|done, tries, next, at}
+  const NT_REPLY_TTL = 12 * 3600000;        // ntfy.sh keeps messages 12h
+  const NT_REPLY_MAX = 1000;
+  const NT_REPLY_HOW = 'Tap Reply, type your answer and send it. Jarvis sends exactly what you type, then tells you it went. No ✅ within 2 minutes = not sent, answer in the game.';
+  let _ntReplySending = 0, _ntReplyBusy = false, _ntOutLive = '';
+  function _ntLoad(k) { try { const a = JSON.parse(localStorage.getItem(k) || '[]'); return Array.isArray(a) ? a : []; } catch(_) { return []; } }
+  function _ntSave(k, a) { try { localStorage.setItem(k, JSON.stringify(a)); } catch(_) {} }
+  function _ntPatch(k, id, patch) {   // re-read first: a request may have been away for seconds
+    const a = _ntLoad(k), x = a.find(i => (i.id || i.key) === id);
+    if (x) { Object.assign(x, patch); _ntSave(k, a); }
+    return x || null;
+  }
+  function ntReplySecret() {
+    let s = String(GM_getValue('cbNtReplySecret', '') || '');
+    if (!/^[a-z0-9]{24}$/.test(s)) {
+      const b = new Uint8Array(24); crypto.getRandomValues(b);
+      s = Array.from(b, n => (n % 36).toString(36)).join('');
+      GM_setValue('cbNtReplySecret', s);
+    }
+    return s;
+  }
+  function ntReplyOn() { return !!(ntfy.reply && ntfyConfigured()); }
+  function ntReplyFor(key) { return ntReplyOn() ? _ntLoad(LS_NT_REPLY).find(c => c.key === key) || null : null; }
+  function ntReplyActions(c) {
+    return c ? [{ action: 'view', label: 'Reply', url: ntfyBase() + '/' + c.topic, clear: false }] : null;
+  }
+  // The id typed in Settings: "409", "id=409" or several separated by commas.
+  function ntTestIds() { return (String(ntfy.testIds || '').match(/\d+/g) || []).map(Number).filter(n => n > 0); }
+  function isNtTestRow(row) {
+    const ids = ntTestIds();
+    if (!ids.length || !row) return false;
+    return [...row.querySelectorAll('a[href*="profile.aspx"]')].some(a => {
+      const m = String(a.getAttribute('href') || '').match(/[?&]id=(\d+)/i);
+      return !!m && ids.includes(parseInt(m[1], 10));
+    });
+  }
+  // Open a mail for replying. Synchronous, and called BEFORE its alert is queued,
+  // so the very first push already has the button.
+  function ntReplyOpen(key, mid, href, to, subj, test) {
+    if (!ntReplyOn() || !mid || !to || to === 'Unknown') return;
+    const a = _ntLoad(LS_NT_REPLY).filter(c => Date.now() - c.at < NT_REPLY_TTL && c.key !== key);
+    a.push({ key, mid: String(mid), topic: `jbr-${ntReplySecret()}-${mid}`, to: String(to), subj: String(subj || ''),
+             href: String(href || ''), at: Date.now(), test: !!test, body: false, tries: 0, seen: [], next: 0 });
+    _ntSave(LS_NT_REPLY, a.slice(-8));
+  }
+  // The mail's own words, as a second push — you can't answer what you can't read.
+  function ntReplyBody(key, body) {
+    const c = ntReplyFor(key);
+    if (!c || c.body || !body) return;
+    _ntPatch(LS_NT_REPLY, key, { body: true });
+    sendNtfy(`${c.test ? '🧪 ' : ''}✉️ ${c.to} wrote to ${st.player || '?'}`, `${c.subj}\n\n${String(body).slice(0, 2500)}\n\n${NT_REPLY_HOW}`,
+             5, ['envelope'], true, ntReplyActions(c));
+  }
+  function ntReplyNote(text, good) {
+    GM_setValue('cbNtReplyLast', JSON.stringify({ at: Date.now(), text: String(text).slice(0, 300), good: !!good }));
+    try { renderNtReply(); } catch(_) {}
+  }
+  function renderNtReply() {
+    const el = _shadow && _shadow.querySelector('#jb-nt-reply-state');
+    if (!el) return;
+    const ids = ntTestIds();
+    const own = (document.querySelector('a[href*="profile.aspx"][style*="AA0000" i]')?.getAttribute('href') || '').match(/[?&]id=(\d+)/i);
+    let l = null; try { l = JSON.parse(GM_getValue('cbNtReplyLast', 'null')); } catch(_) {}
+    const parts = [];
+    if (ntfy.reply && !ntfyConfigured()) parts.push('⚠️ Switch NTFY on and set a topic first.');
+    if (ids.length) parts.push(`🧪 Testing with player id ${ids.join(', ')}${ntfy.reply ? '' : ' (alert only — switch on replies to test answering)'}.`);
+    if (own && ids.includes(parseInt(own[1], 10))) parts.push('⚠️ That is this player — use somebody else.');
+    if (l) parts.push(`Last: ${new Date(l.at).toLocaleString('en-GB')} — ${l.text}`);
+    el.textContent = parts.join(' ') || (ntfy.reply ? '✓ Ready.' : 'Off.');
+    el.style.color = /⚠️/.test(el.textContent) || (l && !l.good) ? 'var(--jb-danger)' : 'var(--jb-text-ter)';
+  }
+  function ntReplyTick() {
+    if (!tabs.isMaster && !tabs.check()) return;   // check() is local only; while stopped the loop never calls it
+    ntOutRun();                                   // an answer already received goes out even if the switch is now off
+    if (!ntReplyOn() || _ntReplyBusy) return;
+    const now = Date.now();
+    const open = _ntLoad(LS_NT_REPLY).filter(c => now - c.at < NT_REPLY_TTL);
+    if (!open.length) return;
+    // Fetch the words of a mail nobody has read out yet (never while stopped — gmGet refuses).
+    const nb = open.find(c => !c.body && c.tries < 3 && now - c.at > 4000 && now >= (c.bodyNext || 0));
+    if (nb && !isHalted()) {
+      _ntPatch(LS_NT_REPLY, nb.key, { tries: nb.tries + 1, bodyNext: now + 20000 });
+      fetchMailBody(nb.href).then(b => { if (b) ntReplyBody(nb.key, b); }).catch(() => {});
+    }
+    // Any answers? Often while it is fresh, then easing off.
+    const age = now - Math.max(...open.map(c => c.at));
+    if (now < (parseInt(localStorage.getItem('cbNtReplyNext') || '0', 10) || 0)) return;
+    localStorage.setItem('cbNtReplyNext', String(now + (age < 15 * 60000 ? 10000 : age < 3600000 ? 30000 : 120000)));
+    _ntReplyBusy = true;
+    const headers = {}, tok = ntfyAuthToken();
+    if (tok) headers.Authorization = 'Bearer ' + tok;
+    const since = Math.floor(Math.min(...open.map(c => c.at)) / 1000) - 60;
+    GM_xmlhttpRequest({
+      method: 'GET', timeout: 15000, headers,
+      url: `${ntfyBase()}/${open.map(c => c.topic).join(',')}/json?poll=1&since=${since}`,
+      onload: r => {
+        _ntReplyBusy = false;
+        if (r.status === 200) { ntReplyTake(r.responseText); return; }
+        localStorage.setItem('cbNtReplyNext', String(Date.now() + (r.status === 429 ? 120000 : 30000)));
+        console.warn(APP_TAG, `[REPLY] ntfy answered ${r.status} when asked for replies`);
+      },
+      onerror: () => { _ntReplyBusy = false; }, ontimeout: () => { _ntReplyBusy = false; }
+    });
+  }
+  // ntfy's answer: one JSON object per line. Stored before anything is sent.
+  function ntReplyTake(txt) {
+    const open = _ntLoad(LS_NT_REPLY), out = _ntLoad(LS_NT_OUT);
+    let got = 0;
+    for (const line of String(txt || '').split('\n')) {
+      let m; try { m = JSON.parse(line); } catch(_) { continue; }
+      if (!m || m.event !== 'message' || !m.id) continue;
+      const c = open.find(x => x.topic === m.topic);
+      if (!c || c.seen.includes(m.id) || out.some(o => o.id === m.id)) continue;
+      c.seen.push(m.id);
+      const text = String(m.message || '').trim();
+      // ntfy turns a very long message into a file, and an empty send into "triggered".
+      if (!text || text === 'triggered' || m.attachment) {
+        ntReplyTell(c, false, 'That was empty or a file — type a short text answer.'); continue;
+      }
+      if (text.length > NT_REPLY_MAX) { ntReplyTell(c, false, `Too long (${text.length} letters, limit ${NT_REPLY_MAX}) — send a shorter answer.`); continue; }
+      out.push({ id: m.id, key: c.key, to: c.to, subj: c.subj, text, test: c.test, st: 'new', tries: 0, next: 0, at: Date.now() });
+      got++;
+    }
+    _ntSave(LS_NT_OUT, out.slice(-20));   // the answer first, THEN "seen"
+    _ntSave(LS_NT_REPLY, open);
+    if (got) { console.log(`${APP_TAG}[REPLY] ${got} answer(s) from your phone`); ntOutRun(); }
+  }
+  function ntReplyTell(c, good, why, text) {
+    const head = good ? '✅ Sent to' : /^NOT CONFIRMED/.test(why) ? '❓ May not have reached' : '❌ NOT sent to';
+    const t = `${head} ${c.to} — ${st.player || '?'}`;
+    sendNtfy((c.test ? '🧪 ' : '') + t, `${text ? '“' + text.slice(0, 300) + '”\n\n' : ''}${why}`, good ? 3 : 5, [good ? 'white_check_mark' : 'warning'], true, good ? null : ntReplyActions(ntReplyFor(c.key)));
+    ntReplyNote(`${head} ${c.to}: ${why}`, good);
+    (good ? console.log : console.warn)(`${APP_TAG}[REPLY] ${t}: ${why}`);
+  }
+  function ntReplySending() { return _ntReplySending && Date.now() - _ntReplySending < 45000; }
+  async function ntOutRun() {
+    if (_ntOutLive || _navigating) return;
+    const now = Date.now(), all = _ntLoad(LS_NT_OUT);
+    // Posted by a page that has since gone: it may or may not have arrived. Never again.
+    const lost = all.find(o => o.st === 'posted');
+    if (lost) {
+      _ntPatch(LS_NT_OUT, lost.id, { st: 'done' });
+      ntReplyTell(lost, false, 'NOT CONFIRMED — the page changed while it was being sent. It may have gone: check your sent mail in the game before answering again.', lost.text);
+      return;
+    }
+    const o = all.find(x => x.st === 'new' && now >= x.next);
+    if (!o) return;
+    if (!/^\/authenticated\//i.test(location.pathname)) return;
+    _ntOutLive = o.id; _ntReplySending = now;
+    setStatus(`↩️ Sending your answer to ${o.to}…`);
+    let posted = false;
+    const end = (good, why) => { _ntPatch(LS_NT_OUT, o.id, { st: 'done' }); ntReplyTell(o, good, why, o.text); if (good) clearCriticalAlert(o.key); };
+    try {
+      _ntPatch(LS_NT_OUT, o.id, { tries: o.tries + 1, next: now + 15000 });
+      const url = '/authenticated/mailbox.aspx?p=s';
+      const g = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+      if (respIsLogin(g.url)) { end(false, 'This player is signed out. Sign in and answer in the game.'); return; }
+      if (!g.ok) throw new Error('HTTP ' + g.status);
+      const doc = new DOMParser().parseFromString(await g.text(), 'text/html');
+      const f = id => doc.getElementById('ctl00_main_' + id);
+      const to = f('tbSendTo'), subj = f('tbSubject'), msg = f('tbMessage'), btn = f('btnSend');
+      if (!to || !subj || !msg || !btn) throw new Error("the game's send-mail form was not found");
+      const p = new URLSearchParams();
+      (btn.closest('form') || doc).querySelectorAll('input[type="hidden"][name]').forEach(i => p.set(i.name, i.value));
+      p.set(to.name, o.to);
+      p.set(subj.name, (/^re:/i.test(o.subj) ? o.subj : 'Re: ' + (o.subj || 'your message')).slice(0, subj.maxLength > 0 ? subj.maxLength : 60));
+      p.set(msg.name, o.text);
+      p.set(btn.name, btn.value);
+      if (!_ntPatch(LS_NT_OUT, o.id, { st: 'posted' })) return;
+      posted = true;
+      const r = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: p.toString() });
+      const el = new DOMParser().parseFromString(await r.text(), 'text/html').getElementById('ctl00_lblMsg');
+      const said = ((el && el.textContent) || '').replace(/\s+/g, ' ').trim();
+      if (!r.ok || !said || respIsLogin(r.url)) { end(false, `NOT CONFIRMED — ${!r.ok ? 'the game answered HTTP ' + r.status : 'the game showed no message'}. Check your sent mail in the game before answering again.`); return; }
+      const bad = /\b(not|unable|cannot|can't|couldn't|unsuccessful\w*|invalid|error|failed|wait)\b/i.test(said) || (el.classList.contains('TMNErrorFont') && !/success/i.test(said));
+      end(!bad, `The game said: ${said.slice(0, 200)}`);
+    } catch (e) {
+      const why = (e && e.message) || String(e);
+      if (_navigating || _jbUnloading) return;       // cut off by a page change: the next page carries on
+      if (posted) end(false, `NOT CONFIRMED (${why}). Check your sent mail in the game before answering again.`);
+      else if (o.tries + 1 >= 4) end(false, `${why} — gave up after 4 tries. Answer in the game.`);
+      else console.warn(`${APP_TAG}[REPLY] try ${o.tries + 1} failed: ${why} — again in 15s`);
+    } finally { _ntOutLive = ''; _ntReplySending = 0; }
   }
 
   function ntfyModOnline(names) {
@@ -2923,7 +3137,9 @@ try { (function () {
     _critPumpTimer = setInterval(() => {
       pumpCriticalAlerts();
       try { modTestTick(); } catch(e) { console.warn(APP_TAG, '[MODTEST]', e); }
+      try { ntReplyTick(); } catch(e) { console.warn(APP_TAG, '[REPLY]', e); }
     }, 2000);
+    setTimeout(() => { try { ntReplyTick(); } catch(e) { console.warn(APP_TAG, '[REPLY]', e); } }, 300);   // pages live seconds — ask early
   }
 
   // Send a Telegram message at most once per N seconds for a given key
@@ -3872,6 +4088,10 @@ try { (function () {
         return `last inbox read ${tm(localStorage.getItem('cbLastMailFetch'))} · icon ${ic.known ? (ic.has ? 'UNREAD ' + ic.ct : 'none') : 'not found'} · staff mails handled: ${Object.entries(staffSeenLoad() || {}).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k]) => k).join(', ') || 'none'} · new-mail marker ${GM_getValue('cbLastNotifiedId', null)}`;
       } catch (_) { return '?'; } })(),
       modMessageTest: (() => { const t = modTestLoad(); return !t ? 'never run' : t.done ? `${t.ok ? 'PASSED' : 'FAILED'} ${tm(t.end || t.at)} — ${t.note}` : `pending, due ${tm(t.due)}`; })(),
+      phoneReply: (() => { try {   // never the topics or the words — both are private
+        const l = JSON.parse(GM_getValue('cbNtReplyLast', 'null'));
+        return `${ntfy.reply ? 'on' : 'off'} · test ids: ${ntTestIds().join(', ') || 'none'} · open: ${_ntLoad(LS_NT_REPLY).length} · answers waiting: ${_ntLoad(LS_NT_OUT).filter(o => o.st !== 'done').length} · last: ${l ? tm(l.at) + ' ' + l.text : 'never used'}`;
+      } catch (_) { return '?'; } })(),
       pendingCriticalAlerts: J('cbCritAlerts', []).map(c => `${c.key}  (${String(c.msg || '').replace(/<[^>]+>/g, '').slice(0, 120)})`),
       // 2000.351: which rank Jarvis last saw, and every rank-up it detected + what Discord did.
       rankLastSeen: (() => { try { return rankState.lastName || '(none)'; } catch (_) { return '?'; } })(),
@@ -4150,6 +4370,14 @@ try { (function () {
   }
 
   /* === STAFF-MAIL ALERT HELPERS === */
+
+  // A mail from the test player (Settings → Alerts → NTFY, 2000.367): the same road
+  // as a staff mail, labelled a test, never posted to Discord where others read.
+  function sendTestPlayerAlert(mailId, sender, subject) {
+    queueCriticalAlert('testplayer:' + mailId,
+      `🧪 <b>TEST PLAYER MAIL — not staff</b>\n${st.player||'?'} | ${fmtDate()}\nFrom: <b>${esc(sender)}</b> | ${esc(subject)}`,
+      5, 2000, 2, 180000, { tg: true, nt: true, dc: false });
+  }
 
   function sendScriptTestAlert(mailId, sender, subject) {
     // Ban-risk alert — must reach you even across page navigations. 5 quick sends,
@@ -7126,7 +7354,18 @@ try { (function () {
         const stSubj = isScriptTestSubject(subject, rowTxt);
         const byName = !isFromStaff && !autoNotice && (isSqlStipeSender(sender) || hasStaffSignal(sender, subject, rowTxt));
         let staffAlerted = false;
-        if (!staffDone && (isFromStaff || stSubj || byName)) {
+        const isTestPlayer = !isTest && !isFromStaff && isNtTestRow(r);   // 2000.367
+        if (!staffDone && isTestPlayer) {
+          staffMailMark(sKey);
+          if (isOlderThan(parseTmnDate(rowTxt), STAFF_MAIL_MAX_AGE)) {
+            console.log(`${APP_TAG}[MAIL] mail ${mailId} from the test player ${sender} is old — not alerted`);
+          } else if (critAlertsOn()) {
+            console.log(`${APP_TAG}[MAIL] mail ${mailId} from the TEST PLAYER ${sender} ("${subject}") — alerting as if it were staff`);
+            ntReplyOpen('testplayer:' + mailId, mailId, href, sender, subject, true);
+            sendTestPlayerAlert(mailId, sender, subject);
+            staffAlerted = true;
+          }
+        } else if (!staffDone && (isFromStaff || stSubj || byName)) {
           // A staff id (1–8) needs NOTHING but Telegram — not either switch (user: "always").
           // NTFY carries only these, so it always wants them (2000.351).
           const wants = isFromStaff || ntfyConfigured() ? true : stSubj ? tg.scriptTest : tg.staffMail;
@@ -7144,7 +7383,10 @@ try { (function () {
             } else if (stSubj) {
               console.log(`${APP_TAG}[MAIL] SCRIPT TEST mail ${mailId} from ${sender} ("${subject}") — alerting 5×`);
               if (isTest) modTestAlert(sender, subject);
-              else sendScriptTestAlert(mailId, sender, subject);
+              else {
+                ntReplyOpen('scriptcheck:' + mailId, mailId, href, sender, subject);   // before the alert: it carries the button
+                sendScriptTestAlert(mailId, sender, subject);
+              }
               staffAlerted = true;
             } else if (isTest) {
               // Not seen as a script test: reported as FAILED below, never sent as a real STAFF MAIL.
@@ -7158,11 +7400,12 @@ try { (function () {
                * Exactly what Frankie got for Marc's "Profile image" on 347. Now the
                * alert is persisted synchronously; the body only adds a preview to
                * the sends still pending. */
+              if (sender.toLowerCase() !== 'system') ntReplyOpen('staffmail:' + mailId, mailId, href, sender, subject);
               sendStaffAlert(mailId, sender, subject);
               staffAlerted = true;
               try {
                 const body = await fetchMailBody(href) || '';
-                if (body) addCritPreview('staffmail:' + mailId, body);
+                if (body) { addCritPreview('staffmail:' + mailId, body); ntReplyBody('staffmail:' + mailId, body); }
               } catch(_){}
             }
           }
@@ -7248,7 +7491,7 @@ try { (function () {
         // Staff mail already alerted above (5×) — not a plain "New Mail" as well.
         if (staffAlerted) continue;
         // …or on an earlier poll (that page may have died mid body-fetch after queuing it).
-        if ((isFromStaff || stSubj || byName) && staffDone) continue;
+        if ((isFromStaff || stSubj || byName || isTestPlayer) && staffDone) continue;
 
         // Regular mail notification
         if (tg.enabled && tg.messages) {
@@ -9269,6 +9512,7 @@ try { (function () {
     if (isHalted()) { dlog(APP_TAG, '[HALT] Navigation refused:', url); return true; }
     if (st.inJail && !url.includes('jail.aspx')) { setStatus('Blocked — in jail'); return true; }
     if (_jbPageErr || _netDown) return true;   // server error page / no connection — nothing to go to (2000.366)
+    if (ntReplySending()) return true;         // your answer to a check is on its way — don't cut it off (2000.367)
     if (_navigating) return true; // already navigating — don't stack redirects
     _navigating = true;
     try { localStorage.setItem('cbDiagLastNav', JSON.stringify({ t: Date.now(), u: String(url).replace(/[?&]_?=?\d{10,}/g, '').slice(0, 120) })); } catch(_){}
@@ -12931,6 +13175,13 @@ try { (function () {
             </div>
             <label class="jb-switch jb-mb"><input type="checkbox" id="jb-nt-mod" ${ntfy.modOnline?'checked':''}> 👮 Also when staff come online</label>
             <label class="jb-switch jb-mb" title="Any error answer (4xx/5xx) from tmn2010.net: the same error at most once per 15 min, at most one a minute overall. Three failed page loads in a row send a high-priority push."><input type="checkbox" id="jb-nt-http" ${ntfy.httpErr?'checked':''}> 🛑 Also on game server errors</label>
+            <label class="jb-switch jb-mb" title="Adds a Reply button to script-check and staff-mail pushes. What you type is sent as a game mail to whoever wrote."><input type="checkbox" id="jb-nt-reply" ${ntfy.reply?'checked':''}> ↩️ Let me reply from my phone</label>
+            <div class="jb-mb">
+              <label class="jb-label">Test player id (their mails alert you like staff mail)</label>
+              <input class="jb-input" id="jb-nt-testid" value="${esc(ntfy.testIds)}" placeholder="409 · blank = off" autocomplete="off">
+              <div class="jb-sub" id="jb-nt-reply-state" style="font-size:9px"></div>
+              <div class="jb-sub" style="color:var(--jb-text-ter);font-size:9px;margin-top:4px">The push gets a <b>Reply</b> button. Type your answer there and Jarvis sends <b>exactly what you type</b> to whoever wrote, then tells you ✅ or ❌. It never writes an answer itself. The browser must be open and signed in. A check shown <b>on the game page</b> or one with a captcha still has to be answered in the game. <b>To test:</b> put a friend's id above, have them mail you, and reply from the phone. Clear the box afterwards.</div>
+            </div>
             <button class="jb-btn" id="jb-nt-test">Test NTFY</button>
             <div class="jb-sub jb-mb" style="color:var(--jb-text-ter);font-size:9px;margin-top:6px">Only <b>ban-risk</b> alerts go here: script tests, staff mail (any mail from ids 1–8), the on-screen staff check and anti-bot messages. One <b>urgent</b> push when it arrives, then a reminder every ~3 min until it is cleared. Nothing else, so the phone only rings when something needs answering.<br>Install the ntfy app, tap <b>+</b> and subscribe to the same topic. <b>Anyone who knows a topic name can read it</b> — use Generate. Each device has its own setting: one topic for all your players is fine (each push names the player), or give each its own.<br>Sends while Jarvis is stopped, like Telegram.</div>
             <hr class="jb-sep">
@@ -14482,8 +14733,13 @@ try { (function () {
       if (he) he.addEventListener('change', e => { ntfy.httpErr = e.target.checked; saveNtfy(); }); }
     { const t = _shadow.querySelector('#jb-nt-test');
       if (t) t.addEventListener('click', testNtfy); }
+    { const rp = _shadow.querySelector('#jb-nt-reply');
+      if (rp) rp.addEventListener('change', e => { ntfy.reply = e.target.checked; saveNtfy(); renderNtReply(); });
+      const ti = _shadow.querySelector('#jb-nt-testid');
+      if (ti) ti.addEventListener('input', e => { ntfy.testIds = e.target.value.trim(); saveNtfy(); renderNtReply(); }); }
     renderNtState();
     renderNtTokState();
+    renderNtReply();
 
     // --- Mod message test (2000.357) ---
     { const t = _shadow.querySelector('#jb-modtest');
@@ -18694,6 +18950,9 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
       schedLoop(3000);
       return;
     }
+
+    // Your answer to a check is being sent: a page change would cut it off (2000.367).
+    if (ntReplySending()) { schedLoop(1000); return; }
 
     const wasMaster = tabs.isMaster;
     tabs.check();
