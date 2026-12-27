@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.372
+// @version      2000.373
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.372
+/*  Jarvis Bot 2000.373
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -442,7 +442,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.372';
+  const APP_VERSION = '2000.373';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -5805,6 +5805,8 @@ try { (function () {
       const msgTxt = msgEl ? (msgEl.textContent||'').trim() : '';
       const bodyTxt = doc.body.textContent||'';
       const lower = bodyTxt.toLowerCase();
+      // Which city this reading was taken in — see travelMovedSince (2000.373).
+      const city = (doc.querySelector('#ctl00_userInfo_lblcity')?.textContent || '').trim();
 
       dlog('[JB][TRAVEL] lblMsg:', msgTxt || '(empty)');
 
@@ -5880,7 +5882,7 @@ try { (function () {
 
       if (jetBtnReady || jetSecs !== null) {
         const cd = jetBtnReady ? 0 : jetSecs;
-        storeTravel({ cd, canNormal:false, comm: commTotal, at:Date.now() });
+        storeTravel({ cd, canNormal:false, comm: commTotal, city, at:Date.now() });
         dlog(APP_TAG, `[TRAVEL] Jet ${cd > 0 ? `in ${Math.round(cd/60)}m` : 'READY'}` +
                       (commTotal != null ? ` (commercial ${Math.round(commTotal/60)}m — not used, jet only)` : ''));
         updateTimers();
@@ -5891,7 +5893,16 @@ try { (function () {
         /* Jet line unreadable. Fall back to the commercial number so we still
          * hold SOME cooldown rather than claiming Ready — but say so, because on
          * a jet-only setup this is the wrong timer and will read ~25m long. */
-        storeTravel({ cd:commTotal, canNormal:false, comm: commTotal, at:Date.now() });
+        storeTravel({ cd:commTotal, canNormal:false, comm: commTotal, city, at:Date.now() });
+        /* "...before you can travel AGAIN" with no jet line: one time, and it covers
+         * the jet (2000.373). It is what the page says after a jet flight or after a
+         * DTM has moved you: diagnostics show the jet flying exactly when it runs
+         * out. The reference reads it the same way since 4.20.302. */
+        if (/before\s+you\s+can\s+travel\s+again/i.test(bodyTxt)) {
+          dlog(APP_TAG, `[TRAVEL] Grounded ${h}h ${m}m ${s}s (jet included)`);
+          updateTimers();
+          return;
+        }
         console.warn(APP_TAG, `[TRAVEL] Could not read the Private Jet time — falling back to the commercial ${h}h ${m}m ${s}s, which runs ~25m long on jet-only. Page said:`,
                      (msgTxt || bodyTxt.replace(/\s+/g, ' ').slice(0, 200)));
         updateTimers();
@@ -5921,7 +5932,7 @@ try { (function () {
                       doc.querySelector('input[type=radio][name="ctl00$main$citieslist"]') !== null);
 
       if (canNow) {
-        storeTravel({ cd:0, canNormal:true, at:Date.now() });
+        storeTravel({ cd:0, canNormal:true, city, at:Date.now() });
         dlog('[JB][TRAVEL] Ready to travel');
       } else {
         dlog('[JB][TRAVEL] Could not parse — keeping existing timer');
@@ -5931,6 +5942,17 @@ try { (function () {
   }
 
   function storeTravel(d) { if(d) localStorage.setItem('cbTravelTimer', JSON.stringify({...d, fetchAt:Date.now()})); }
+
+  /* A finished DTM moves you to another city and grounds you for 20 minutes, while
+   * the stored timer still says Ready from before (2000.373). True when we are not
+   * in the city the timer was read in, i.e. that reading is out of date. */
+  function travelMovedSince() {
+    try {
+      const was = String(JSON.parse(localStorage.getItem('cbTravelTimer') || '{}').city || '').toLowerCase();
+      const now = String(getCurCity() || '').toLowerCase();
+      return !!was && !!now && !was.includes(now) && !now.includes(was);
+    } catch(_) { return false; }
+  }
 
   function getTravel() {
     const raw = localStorage.getItem('cbTravelTimer');
@@ -16199,6 +16221,19 @@ try { (function () {
 
     // If not on travel page, navigate there
     if (pg !== 'travel') {
+      /* Moved since the timer was read? Read it again quietly first: opening the
+       * travel page straight after a DTM only finds we are grounded. If that read
+       * tells us nothing, go and look after 15s as before (2000.373). */
+      if (travelMovedSince()) {
+        const asked = parseInt(localStorage.getItem('cbTravelRecheckAt') || '0', 10) || 0;
+        const ago = Date.now() - asked;
+        if (ago > 120000) {
+          localStorage.setItem('cbTravelRecheckAt', String(Date.now()));
+          fetchTravel();
+          return false;
+        }
+        if (ago < 15000) return false;
+      }
       console.log('[JB][TRAVEL] Navigating to travel page for auto-travel to', goal.city, goal.why === 'mission' ? `(mission task: ${goal.task})` : '(hot city)');
       localStorage.setItem(LS_TRAVEL_PENDING, '1');
       setStatus(`✈️ Traveling to ${goal.city}${goal.why === 'mission' ? ' (mission)' : ''}...`);
@@ -16386,7 +16421,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
           localStorage.setItem('cbTravelWantedAt', String(Date.now()));
           // Survives the postback, so checkStuck() doesn't call this a stall.
           localStorage.setItem('cbActionLockUntil', String(Date.now() + 8000));
-          storeTravel({ cd: 20*60, canNormal: false, at: Date.now() });   // jet is always 20 min
+          storeTravel({ cd: 20*60, canNormal: false, city: hotCity, at: Date.now() });   // jet is always 20 min
           st.acting = true; st.action = 'travel';
           GM_setValue('cbActStart', Date.now());
           saveSt();
