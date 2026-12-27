@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.371
+// @version      2000.372
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.371
+/*  Jarvis Bot 2000.372
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -442,7 +442,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.371';
+  const APP_VERSION = '2000.372';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -1667,7 +1667,10 @@ try { (function () {
       }
 
       // Check sleep mode — don't auto-login during sleep window
-      if (GM_getValue('jbSleepOn', false)) {
+      // …unless a real check is waiting for your answer: that needs the session (2000.372).
+      let checkWaits = false;
+      try { checkWaits = GM_getValue('cbCheckHoldOn', true) !== false && JSON.parse(localStorage.getItem('cbCheckHold') || '[]').some(h => h && !h.test); } catch(_) {}
+      if (GM_getValue('jbSleepOn', false) && !checkWaits) {
         const sleepTime = GM_getValue('jbSleepTime', '23:00');
         const wakeTime = GM_getValue('jbWakeTime', '07:00');
         const sleepMode = GM_getValue('jbSleepMode', 'daily');
@@ -2598,7 +2601,7 @@ try { (function () {
         ntReplyTell(c, false, 'That was empty or a file — type a short text answer.'); continue;
       }
       if (text.length > NT_REPLY_MAX) { ntReplyTell(c, false, `Too long (${text.length} letters, limit ${NT_REPLY_MAX}) — send a shorter answer.`); continue; }
-      out.push({ id: m.id, key: c.key, to: c.to, subj: c.subj, text, test: c.test, st: 'new', tries: 0, next: 0, at: Date.now() });
+      out.push({ id: m.id, key: c.key, mid: c.mid, to: c.to, subj: c.subj, text, test: c.test, st: 'new', tries: 0, next: 0, at: Date.now() });
       got++;
     }
     _ntSave(LS_NT_OUT, out.slice(-20));   // the answer first, THEN "seen"
@@ -2622,6 +2625,7 @@ try { (function () {
    * The loop and safeNav stand still meanwhile (ntReplySending). */
   const NT_COMPOSE = '/authenticated/mailbox.aspx?p=s';
   const NT_OUT_MAX_MS = 10 * 60000;
+  const NT_BAD_RE = /\b(not|unable|cannot|can't|couldn't|unsuccessful\w*|invalid|error|failed|wait|required)\b/i;
   function ntReplySending() {
     return _ntLoad(LS_NT_OUT).some(o => (o.st === 'new' && Date.now() - o.at < 90000 && o.tries < 5) || (o.st === 'posted' && Date.now() - (o.postedAt || 0) < 30000));
   }
@@ -2653,12 +2657,12 @@ try { (function () {
     const now = Date.now(), all = _ntLoad(LS_NT_OUT);
     const end = (o, good, why) => {
       _ntPatch(LS_NT_OUT, o.id, { st: 'done' }); ntReplyTell(o, good, why, o.text);
-      if (good) clearCriticalAlert(o.key); else ntFormShape();
+      if (good) { clearCriticalAlert(o.key); checkHoldAnswered(o.to); } else ntFormShape();
     };
     const verdict = o => {
       const said = ntGameSaid();
       if (!said) { end(o, false, 'NOT CONFIRMED — the game showed no message. Check your sent mail in the game before answering again.'); return; }
-      const bad = /\b(not|unable|cannot|can't|couldn't|unsuccessful\w*|invalid|error|failed|wait|required)\b/i.test(said);
+      const bad = NT_BAD_RE.test(said);
       if (!bad && /\bsent\b|success/i.test(said)) end(o, true, `The game said: ${said.slice(0, 200)}`);
       else if (bad) end(o, false, `The game said: ${said.slice(0, 200)}`);
       else end(o, false, `NOT CONFIRMED — the game said: ${said.slice(0, 200)}. Check your sent mail in the game before answering again.`);
@@ -2685,6 +2689,19 @@ try { (function () {
       return;
     }
     _ntOutLive = o.id;
+    setStatus(`↩️ Checking the mail from ${o.to} is in this player's inbox…`);
+    ntMailIsHere(o).then(ok => {
+      const c = _ntLoad(LS_NT_OUT).find(x => x.id === o.id);
+      if (!c || c.st !== 'new') { _ntOutLive = ''; return; }
+      if (ok === 'yes') { ntOutFill(o, to, subj, msg, verdict); return; }
+      _ntOutLive = '';
+      if (ok === 'no') end(o, false, `SAFETY STOP — that mail is not in the inbox of the player signed in on this browser, so nothing was sent. Answer it in the game, as ${st.player || 'the player who got it'}.`);
+      else if (o.tries >= 4) end(o, false, 'SAFETY STOP — the inbox could not be read to check this is the right player, so nothing was sent. Answer in the game.');
+      else _ntPatch(LS_NT_OUT, o.id, { tries: o.tries + 1, next: Date.now() + 5000 });
+    });
+  }
+  // Fill in the game's form and press its Send button, after the pause it takes to look it over.
+  function ntOutFill(o, to, subj, msg, verdict) {
     setStatus(`↩️ Sending your answer to ${o.to}…`);
     const put = (el, v) => { el.focus(); el.value = v; for (const ev of ['input', 'change', 'blur']) el.dispatchEvent(new Event(ev, { bubbles: true })); };
     const max = subj.maxLength > 0 ? subj.maxLength : 60;
@@ -2700,7 +2717,122 @@ try { (function () {
       b.click();
       // Still here after 20s: the page refused to submit (or is very slow) — say what it shows.
       setTimeout(() => { if (!_jbUnloading) { const c = _ntLoad(LS_NT_OUT).find(x => x.id === o.id); if (c && c.st === 'posted') verdict(c); _ntOutLive = ''; } }, 20000);
-    }, 700);
+    }, 4000 + Math.floor(Math.random() * 4000) + Math.min(12000, o.text.length * 60));
+  }
+
+  /* === HOLD UNTIL A CHECK IS ANSWERED (2000.372) ===
+   * User, 2026-12-27: "stop the script and run enough for the reply to send …
+   * until you reply". A staff / script-test mail arrives → Jarvis plays nothing
+   * more until the PERSON has answered it: no actions, no page changes, no
+   * healing, no breaks or sleep logout. What still runs is only what the answer
+   * needs — the alerts, the ntfy lookup, the staff-mail check (a second question
+   * must reach you) and the keep-alive, so the tab stays signed in.
+   * Ends: your answer went out (from the phone, or by hand in the game) and then a
+   * few minutes' wait in case they write again; ▶ Resume on the bar; ALL on.
+   * It never times out for real staff mail. A test player's lapses after 15 min. */
+  const LS_CHECK_HOLD = 'cbCheckHold';      // [{key, to, at, test}]
+  const LS_CHECK_REST = 'cbCheckRestUntil';
+  const CHECK_TEST_HOLD_MS = 15 * 60000;
+  function checkHoldList() {
+    if (GM_getValue('cbCheckHoldOn', true) === false) return [];
+    return _ntLoad(LS_CHECK_HOLD).filter(h => h && (!h.test || Date.now() - h.at < CHECK_TEST_HOLD_MS));
+  }
+  function checkRestUntil() { return parseInt(localStorage.getItem(LS_CHECK_REST) || '0', 10) || 0; }
+  function checkHeld() { return checkHoldList().length > 0 || checkRestUntil() > Date.now(); }
+  function checkHoldStart(key, to, test) {
+    if (GM_getValue('cbCheckHoldOn', true) === false || !to || /^(system|unknown)$/i.test(String(to).trim())) return;
+    const a = checkHoldList().filter(h => h.key !== key);
+    a.push({ key, to: String(to), at: Date.now(), test: !!test });
+    _ntSave(LS_CHECK_HOLD, a.slice(-10));
+    // A click still waiting to happen must not come back to life afterwards.
+    st.acting = false; st.action = ''; GM_setValue('cbActStart', 0); saveSt();
+    console.warn(`${APP_TAG}[CHECK] ${test ? 'test ' : ''}mail from ${to} — playing stops until you answer it`);
+    try { checkHoldPaint(); } catch(_) {}
+  }
+  // An answer to `to` went out: anything of theirs is dealt with.
+  function checkHoldAnswered(to) {
+    const n = s => String(s || '').trim().toLowerCase();
+    const a = checkHoldList(), left = a.filter(h => n(h.to) !== n(to));
+    if (left.length === a.length) return;
+    _ntSave(LS_CHECK_HOLD, left);
+    for (const h of a) if (!left.includes(h)) clearCriticalAlert(h.key);
+    if (!left.length) localStorage.setItem(LS_CHECK_REST, String(Date.now() + 120000 + Math.floor(Math.random() * 150000)));
+    console.log(`${APP_TAG}[CHECK] answered ${to}${left.length ? ` — still waiting for ${left.map(h => h.to).join(', ')}` : ' — playing again in a few minutes'}`);
+    try { checkHoldPaint(); } catch(_) {}
+  }
+  function checkHoldClear(why) {
+    if (!checkHeld()) return;
+    localStorage.removeItem(LS_CHECK_HOLD); localStorage.removeItem(LS_CHECK_REST);
+    console.log(`${APP_TAG}[CHECK] hold ended — ${why}`);
+    try { checkHoldPaint(); } catch(_) {}
+  }
+  function checkHoldNote(key) {
+    return checkHoldList().some(h => h.key === key) ? '\n✋ Jarvis has stopped playing until you answer.' : '';
+  }
+  function checkHoldText() {
+    const l = checkHoldList();
+    if (l.length) return `✋ Mail from ${[...new Set(l.map(h => h.to + (h.test ? ' (test)' : '')))].join(', ')} — Jarvis waits for your answer`;
+    const s = Math.max(0, Math.ceil((checkRestUntil() - Date.now()) / 1000));
+    return `✋ Answered — Jarvis plays again in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  }
+  function checkHoldPaint() {
+    let el = document.getElementById('jb-checkhold');
+    if (!checkHeld() || isHalted()) { if (el) el.remove(); return; }
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'jb-checkhold';
+      el.style.cssText = 'position:fixed;bottom:52px;left:0;right:0;margin:0 auto;width:max-content;max-width:95vw;z-index:2147483646;background:#1a1a1a;color:#ff8a80;font:bold 13px monospace;padding:6px 10px;border:1px solid #ff8a80;border-radius:6px;display:flex;align-items:center;gap:10px;';
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = '▶ Resume now';
+      b.style.cssText = 'background:#2e7d32;color:#fff;border:none;border-radius:4px;padding:3px 8px;font:bold 11px monospace;cursor:pointer;';
+      b.addEventListener('click', e => { if (e.isTrusted) checkHoldClear('Resume pressed'); });
+      el.append(document.createElement('span'), b);
+      document.documentElement.appendChild(el);
+    }
+    el.firstChild.textContent = checkHoldText();
+  }
+  /* Answering by hand in the game counts too: remember who a mail is going to when
+   * YOU press Send, and believe it only once the next page says it was sent. */
+  const LS_HAND_SEND = 'cbHandSend';
+  function checkHoldInit() {
+    try {
+      const h = JSON.parse(localStorage.getItem(LS_HAND_SEND) || 'null');
+      if (h && /\/mailbox\.aspx$/i.test(location.pathname)) {
+        localStorage.removeItem(LS_HAND_SEND);
+        const said = ntGameSaid();
+        if (Date.now() - h.at < 60000 && /\bsent\b/i.test(said) && !NT_BAD_RE.test(said)) checkHoldAnswered(h.to);
+      }
+    } catch(_) {}
+    document.addEventListener('click', e => {
+      if (!e.isTrusted || !e.target || e.target.id !== 'ctl00_main_btnSend') return;
+      const to = document.getElementById('ctl00_main_tbSendTo');
+      if (to && to.value.trim()) localStorage.setItem(LS_HAND_SEND, JSON.stringify({ to: to.value.trim(), at: Date.now() }));
+    }, true);
+    checkHoldPaint();
+    setInterval(() => { try { checkHoldPaint(); } catch(_) {} }, 1000);
+  }
+
+  /* RIGHT PLAYER OR NOTHING (2000.372). An answer sent from the wrong account
+   * would give every player away. Mail ids belong to one account, so just before
+   * anything is typed the inbox of whoever is signed in HERE is read, and the mail
+   * being answered must be in it. Not there, or not readable → nothing is sent.
+   * Plain fetch, not gmGet: this is you answering, so it works while stopped. */
+  async function ntMailIsHere(o) {
+    const mid = String(o.mid || String(o.key || '').split(':')[1] || '');
+    if (!/^\d+$/.test(mid)) return 'no';
+    try {
+      const r = await fetch('/authenticated/mailbox.aspx?p=m', { credentials: 'same-origin', cache: 'no-store' });
+      if (!r.ok || !/\/authenticated\/mailbox\.aspx/i.test(r.url)) return 'error';
+      const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+      const links = [...doc.querySelectorAll('a[href*="mailbox.aspx"][href*="id="]')];
+      if (!links.length) return 'error';
+      const l = links.find(a => parseMailId(a.getAttribute('href')) === mid);
+      if (!l) return 'no';
+      // …and it must be from the person being written to.
+      const row = l.closest('tr');
+      return row && row.textContent.toLowerCase().includes(String(o.to).trim().toLowerCase()) ? 'yes' : 'no';
+    } catch(_) { return 'error'; }
   }
 
   function ntfyModOnline(names) {
@@ -3840,6 +3972,7 @@ try { (function () {
     st.halted = false;
     GM_setValue('cbHalted', false);
     saveSt();
+    try { checkHoldClear('switched back on'); } catch(_){}
     try { sgUnblock(); } catch(_){}   // a Starvinggeeks 403 pause ends at Stop → Start, as in the owner's (2000.356)
     startAllServices();
     console.log(`${APP_TAG}[HALT] Resumed.${reason ? ' (' + reason + ')' : ''}`);
@@ -4146,6 +4279,7 @@ try { (function () {
         return `last inbox read ${tm(localStorage.getItem('cbLastMailFetch'))} · icon ${ic.known ? (ic.has ? 'UNREAD ' + ic.ct : 'none') : 'not found'} · staff mails handled: ${Object.entries(staffSeenLoad() || {}).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k]) => k).join(', ') || 'none'} · new-mail marker ${GM_getValue('cbLastNotifiedId', null)}`;
       } catch (_) { return '?'; } })(),
       modMessageTest: (() => { const t = modTestLoad(); return !t ? 'never run' : t.done ? `${t.ok ? 'PASSED' : 'FAILED'} ${tm(t.end || t.at)} — ${t.note}` : `pending, due ${tm(t.due)}`; })(),
+      checkHold: (() => { try { return `${GM_getValue('cbCheckHoldOn', true) !== false ? 'on' : 'OFF'} · ${checkHeld() ? checkHoldText() : 'not holding'}`; } catch (_) { return '?'; } })(),
       phoneReply: (() => { try {   // never the topics or the words — both are private
         const l = JSON.parse(GM_getValue('cbNtReplyLast', 'null'));
         return `${ntfy.reply ? 'on' : 'off'} · test ids: ${ntTestIds().join(', ') || 'none'} · open: ${_ntLoad(LS_NT_REPLY).length} · answers waiting: ${_ntLoad(LS_NT_OUT).filter(o => o.st !== 'done').length} · last: ${l ? tm(l.at) + ' ' + l.text : 'never used'} · send form: ${GM_getValue('cbNtReplyForm', '') || 'not recorded'}`;
@@ -4433,7 +4567,7 @@ try { (function () {
   // as a staff mail, labelled a test, never posted to Discord where others read.
   function sendTestPlayerAlert(mailId, sender, subject) {
     queueCriticalAlert('testplayer:' + mailId,
-      `🧪 <b>TEST PLAYER MAIL — not staff</b>\n${st.player||'?'} | ${fmtDate()}\nFrom: <b>${esc(sender)}</b> | ${esc(subject)}`,
+      `🧪 <b>TEST PLAYER MAIL — not staff</b>\n${st.player||'?'} | ${fmtDate()}\nFrom: <b>${esc(sender)}</b> | ${esc(subject)}${checkHoldNote('testplayer:' + mailId)}`,
       5, 2000, 0, 180000, { tg: true, nt: true, dc: false });   // a test: no reminders (2000.370)
   }
 
@@ -4443,7 +4577,7 @@ try { (function () {
     // chases you down before the no-reply window closes.
     queueCriticalAlert(
       'scriptcheck:' + (mailId || contentHash(sender + subject)),
-      `❗ <b>SCRIPT CHECK (inbox)</b>\n${st.player||'?'} | ${fmtDate()}\nFrom: ${esc(sender)} | ${esc(subject)}\n⚠️ Reply in-game to avoid a soft ban`,
+      `❗ <b>SCRIPT CHECK (inbox)</b>\n${st.player||'?'} | ${fmtDate()}\nFrom: ${esc(sender)} | ${esc(subject)}\n⚠️ Reply in-game to avoid a soft ban${checkHoldNote('scriptcheck:' + mailId)}`,
       5, 2000, 10, 180000
     );
   }
@@ -4462,7 +4596,7 @@ try { (function () {
     const preview = body ? `\n<pre>${esc(body.substring(0,300))}</pre>` : '';
     queueCriticalAlert(
       'staffmail:' + (mailId || contentHash(sender + subject)),
-      `❗ <b>STAFF MAIL</b>\n${st.player||'?'} | ${fmtDate()}\nFrom: <b>${esc(sender)}</b> | ${esc(subject)}${preview}`,
+      `❗ <b>STAFF MAIL</b>\n${st.player||'?'} | ${fmtDate()}\nFrom: <b>${esc(sender)}</b> | ${esc(subject)}${checkHoldNote('staffmail:' + mailId)}${preview}`,
       5, 2000, 6, 180000
     );
   }
@@ -4679,7 +4813,7 @@ try { (function () {
    * rather than resolving empty keeps every caller's existing error path — they
    * all log a failed scan and keep their last reading, which is exactly right. */
   function owFetch(url) {
-    if (isHalted()) return Promise.reject(new Error('halted'));
+    if ((isHalted() || checkHeld())) return Promise.reject(new Error('halted'));
     const ac = new AbortController();
     const tm = setTimeout(() => ac.abort(), OW_TIMEOUT);
     return fetch(url, { method:'GET', credentials:'include', cache:'no-store', signal:ac.signal, headers:{'X-CB-Watch':'1'} })
@@ -4947,7 +5081,7 @@ try { (function () {
    * metronome. Never shorter than the setting. */
   function watchJit(ms) { return Math.round(ms * (1 + Math.random() * 0.2)); }
   function maybeWatchScan() {
-    if (isHalted() || paused) return false;
+    if ((isHalted() || checkHeld()) || paused) return false;
     const now = Date.now();
     if (owEnabled() && now >= watchDueAt('ow')) {
       watchSetDue('ow', watchJit(Math.max(OW_MIN_SEC, Number(ow.sec || OW_DEF_SEC)) * 1000));
@@ -5655,7 +5789,7 @@ try { (function () {
   const TRAVEL_WAIT_RE = /before\s+you\s+can\s+travel|you\s+have\s+to\s+wait|you\s+cannot\s+travel|have\s+to\s+wait\s+\d/i;
 
   async function fetchTravel() {
-    if (isHalted()) return;
+    if ((isHalted() || checkHeld())) return;
     try {
       const url = `${window.location.origin}${TRAVEL_PATH}?_=${Date.now()}`;
       dlog('[JB][TRAVEL] Fetching:', url);
@@ -5859,7 +5993,7 @@ try { (function () {
   }
 
   async function fetchProt() {
-    if (isHalted()) return;
+    if ((isHalted() || checkHeld())) return;
     try {
       const url = `${window.location.origin}/authenticated/statistics.aspx?p=p&_=${Date.now()}`;
       const r = await fetch(url, { method:'GET', headers:{'Cache-Control':'no-cache'}, credentials:'same-origin' });
@@ -6146,7 +6280,7 @@ try { (function () {
   /* Returns true when every page asked for was read and stored (2000.354), so
    * maybeBgFetch only books the long gap after a fetch that actually landed. */
   async function collectTimers(which) {
-    if (isHalted()) return false;
+    if ((isHalted() || checkHeld())) return false;
     if (st.inJail || paused) return false;
     let ok = true;
     try {
@@ -6318,7 +6452,7 @@ try { (function () {
 
   // Returns true if it fired something (the caller doesn't wait on it).
   function maybeBgFetch() {
-    if (isHalted() || st.inJail || paused || st.acting) return false;
+    if ((isHalted() || checkHeld()) || st.inJail || paused || st.acting) return false;
     const pollMs = Math.max(30, Math.min(900, Number(cfg.bgPollSec) || 300)) * 1000;
     const now = Date.now();
     if (now >= bgDueAt('oc'))     { bgFetchOcDtm('oc', pollMs);  return true; }
@@ -6494,6 +6628,7 @@ try { (function () {
    *   · A fetch that lands on the login page does NOT trigger the session check
    *     (quiet), so it can never reload us into a re-login during sleep. */
   function loopHeldReason() {
+    if (checkHeld()) return 'waiting for your answer to a check';
     if (_uiPaused) return 'Settings open';
     if (paused) return 'paused';
     if (breaks.isSleeping || (breaks.sleepOn && isSleepWindow())) return 'sleep';
@@ -7069,7 +7204,7 @@ try { (function () {
   }
   // Fire-and-forget from mainLoop: read one queued mail, build the payments.
   async function ocPayRead() {
-    if ((!cfg.ocPayoutOn && !cfg.ocTeamCheck) || _ocPayBusy || isHalted() || !tabs.isMaster) return;
+    if ((!cfg.ocPayoutOn && !cfg.ocTeamCheck) || _ocPayBusy || (isHalted() || checkHeld()) || !tabs.isMaster) return;
     const wait = opJ(LS_OCPAY_MAILS, []);
     if (!wait.length) return;
     const w = wait[0];
@@ -7419,6 +7554,7 @@ try { (function () {
             console.log(`${APP_TAG}[MAIL] mail ${mailId} from the test player ${sender} is old — not alerted`);
           } else if (critAlertsOn()) {
             console.log(`${APP_TAG}[MAIL] mail ${mailId} from the TEST PLAYER ${sender} ("${subject}") — alerting as if it were staff`);
+            checkHoldStart('testplayer:' + mailId, sender, true);
             ntReplyOpen('testplayer:' + mailId, mailId, href, sender, subject, true);
             sendTestPlayerAlert(mailId, sender, subject);
             staffAlerted = true;
@@ -7443,6 +7579,7 @@ try { (function () {
               console.log(`${APP_TAG}[MAIL] SCRIPT TEST mail ${mailId} from ${sender} ("${subject}") — alerting ×${critCopies()}`);
               if (isTest) modTestAlert(sender, subject);
               else {
+                checkHoldStart('scriptcheck:' + mailId, sender);
                 ntReplyOpen('scriptcheck:' + mailId, mailId, href, sender, subject);   // before the alert: it carries the button
                 sendScriptTestAlert(mailId, sender, subject);
               }
@@ -7460,6 +7597,7 @@ try { (function () {
                * Exactly what Frankie got for Marc's "Profile image" on 347. Now the
                * alert is persisted synchronously; the body only adds a preview to
                * the sends still pending. */
+              checkHoldStart('staffmail:' + mailId, sender);
               if (sender.toLowerCase() !== 'system') ntReplyOpen('staffmail:' + mailId, mailId, href, sender, subject);
               sendStaffAlert(mailId, sender, subject);
               staffAlerted = true;
@@ -7475,7 +7613,7 @@ try { (function () {
         }
 
         // Held-loop check: staff mail was all it came for (2000.355).
-        if (staffOnly) continue;
+        if (staffOnly || checkHeld()) continue;   // a check just arrived: nothing else in this inbox is acted on
 
         /* Invite handling. Both kinds run the identical gate sequence, so it lives
          * in one place — the OC and DTM versions had drifted apart, which is how
@@ -7727,7 +7865,7 @@ try { (function () {
     opSet(LS_MAIL_TODO, q.slice(-40));
   }
   async function mailTodoRun() {
-    if (_todoBusy || isHalted() || !tabs.isMaster || !opJ(LS_MAIL_TODO, []).length) return;
+    if (_todoBusy || (isHalted() || checkHeld()) || !tabs.isMaster || !opJ(LS_MAIL_TODO, []).length) return;
     _todoBusy = true;
     try {
       for (let g = 0; g < 12; g++) {
@@ -8097,7 +8235,7 @@ try { (function () {
     setStatus(`🛒 OC: buying ${G.buyName}`);
     // A single GET from the store page (so the referer is the store), never a
     // click-plus-fallback pair that could fire the purchase twice.
-    setTimeout(() => { if (!isHalted()) location.assign(href); }, rndDelay(DLY.quick));
+    setTimeout(() => { if (!isHalted() && !checkHeld()) location.assign(href); }, rndDelay(DLY.quick));
     return true;
   }
 
@@ -9548,7 +9686,7 @@ try { (function () {
       } catch(_){}
       noteJailSentence(raw);   // the page states how long — record it
       const was = st.inJail; st.inJail = true;
-      if (!was) { if (st.action && !st.pending) st.pending = st.action; st.acting = false; st.action = ''; st.refresh = true; GM_setValue('cbActStart',0); saveSt(); setTimeout(() => { window.location.href = '/authenticated/jail.aspx?'+Date.now(); }, 1000); }
+      if (!was) { if (st.action && !st.pending) st.pending = st.action; st.acting = false; st.action = ''; st.refresh = true; GM_setValue('cbActStart',0); saveSt(); if (!checkHeld()) setTimeout(() => { window.location.href = '/authenticated/jail.aspx?'+Date.now(); }, 1000); }
       return true;
     }
     if (st.inJail) clearJailSentence();   // out, on a page that would have said otherwise
@@ -9577,6 +9715,7 @@ try { (function () {
     if (st.inJail && !url.includes('jail.aspx')) { setStatus('Blocked — in jail'); return true; }
     if (_jbPageErr || _netDown) return true;   // server error page / no connection — nothing to go to (2000.366)
     if (ntReplySending()) return true;         // your answer to a check is on its way — don't cut it off (2000.367)
+    if (checkHeld()) { dlog(APP_TAG, '[CHECK] Navigation refused:', url); return true; }   // waiting for your answer (2000.372)
     if (_navigating) return true; // already navigating — don't stack redirects
     _navigating = true;
     try { localStorage.setItem('cbDiagLastNav', JSON.stringify({ t: Date.now(), u: String(url).replace(/[?&]_?=?\d{10,}/g, '').slice(0, 120) })); } catch(_){}
@@ -11966,7 +12105,7 @@ try { (function () {
 
   async function doShotRetreat(info) {
     if (!cfg.shotRetreatOn) return false;
-    if (isHalted()) return false;
+    if ((isHalted() || checkHeld())) return false;
     if (_shotActive) { console.warn(APP_TAG, '[SHOT] retreat already running - ignoring duplicate'); return false; }
     _shotActive = true;
     const wasActing = st.acting;
@@ -12041,7 +12180,7 @@ try { (function () {
   }
 
   async function doForumRefresh() {
-    if (isHalted()) return;
+    if ((isHalted() || checkHeld())) return;
     if (!cfg.forumRefreshOn || !tabs.isMaster) return;
     const due = forumNextDue();
     if (!due) { scheduleForumRefresh(); return; }      // first run: schedule, don't fire
@@ -12176,7 +12315,7 @@ try { (function () {
   let _hotBusy = false;
 
   async function fetchHotBg() {
-    if (isHalted() || _hotBusy) return false;
+    if ((isHalted() || checkHeld()) || _hotBusy) return false;
     _hotBusy = true;
     try {
       const r = await fetch('/authenticated/statistics.aspx?_=' + Date.now(),
@@ -12214,7 +12353,7 @@ try { (function () {
    * longer NAVIGATES — the background read does the same job without dragging
    * Jarvis to the statistics page. */
   function fetchHot() {
-    if (isHalted()) return;
+    if ((isHalted() || checkHeld())) return;
     if (getHot()) return;
     const last = parseInt(localStorage.getItem('cbHotFetchAt')||'0',10);
     if (Date.now() - last < 60000) return;   // one attempt a minute is plenty
@@ -13182,6 +13321,7 @@ try { (function () {
               <label class="jb-switch"><input type="checkbox" id="jb-tg-st" ${tg.scriptTest?'checked':''}> Script test</label>
               <label class="jb-switch"><input type="checkbox" id="jb-tg-staff" ${tg.staffMail?'checked':''}> Staff mail</label>
               <label class="jb-switch"><input type="checkbox" id="jb-tg-sql" ${tg.sqlCheck?'checked':''}> Staff check page</label>
+              <label class="jb-switch" title="When a script check or staff mail arrives, Jarvis stops playing until you have answered it (from your phone or in the game), then waits 2-4 minutes. A test player's mail does the same for up to 15 minutes. No healing meanwhile."><input type="checkbox" id="jb-checkhold-on" ${GM_getValue('cbCheckHoldOn', true) !== false ? 'checked' : ''}> ✋ Stop playing until I answer a check</label>
               <label class="jb-switch" title="How many times the same alert is sent to Telegram straight away. Reminders every 3 minutes still follow until it is dealt with.">Copies of each check alert <select class="jb-input" id="jb-crit-copies" style="width:auto;margin-left:4px">${[1,2,3,4,5].map(n => `<option value="${n}"${n === critCopies() ? ' selected' : ''}>${n}</option>`).join('')}</select></label>
               <label class="jb-switch"><input type="checkbox" id="jb-tg-logout" ${tg.logout?'checked':''}> Logout</label>
             </div>
@@ -14699,6 +14839,7 @@ try { (function () {
     _shadow.querySelector('#jb-tg-msgs').addEventListener('change', e => { tg.messages = e.target.checked; saveTg(); });
     _shadow.querySelector('#jb-tg-st').addEventListener('change', e => { tg.scriptTest = e.target.checked; saveTg(); });
     _shadow.querySelector('#jb-tg-staff').addEventListener('change', e => { tg.staffMail = e.target.checked; saveTg(); });
+    _shadow.querySelector('#jb-checkhold-on').addEventListener('change', e => { if (!e.target.checked) checkHoldClear('switched off in Settings'); GM_setValue('cbCheckHoldOn', e.target.checked); });
     _shadow.querySelector('#jb-crit-copies').addEventListener('change', e => GM_setValue('cbCritCopies', parseInt(e.target.value, 10) || 2));
     _shadow.querySelector('#jb-tg-sql').addEventListener('change', e => { tg.sqlCheck = e.target.checked; saveTg(); });
     _shadow.querySelector('#jb-tg-logout').addEventListener('change', e => { tg.logout = e.target.checked; saveTg(); });
@@ -15698,7 +15839,7 @@ try { (function () {
 
   let _missionBusy = false;
   async function fetchMission() {
-    if (isHalted() || _missionBusy) return false;
+    if ((isHalted() || checkHeld()) || _missionBusy) return false;
     _missionBusy = true;
     try {
       const r = await fetch('/authenticated/missions.aspx?_=' + Date.now(), { credentials: 'same-origin', cache: 'no-store' });
@@ -15719,7 +15860,7 @@ try { (function () {
   }
 
   async function missionStart(reason) {
-    if (isHalted()) return false;
+    if ((isHalted() || checkHeld())) return false;
     const now = Date.now();
     if (now - (parseInt(localStorage.getItem('cbMissionStartAt') || '0', 10) || 0) < 60000) return false;
     localStorage.setItem('cbMissionStartAt', String(now));
@@ -15769,7 +15910,7 @@ try { (function () {
 
   // Called every main-loop tick (master tab, not halted). Cheap when nothing is due.
   function missionTick() {
-    if (!cfg.missionOn || isHalted() || !tabs.isMaster) return;
+    if (!cfg.missionOn || (isHalted() || checkHeld()) || !tabs.isMaster) return;
     const now = Date.now();
     if (/\/missions\.aspx/i.test(location.pathname)) {
       // On the page already: read it for free, at most every few seconds.
@@ -16927,7 +17068,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     /* This clicks the game's refresh control, which fires a real XHR to
      * hndlr.ashx — indistinguishable from an open, active browser. Precisely the
      * signal a halt exists to remove. */
-    if (isHalted()) return false;
+    if ((isHalted() || checkHeld())) return false;
     if (paused || _navigating || st.acting || st.inJail) return false;
     // The refresh control only exists on ordinary game pages.
     const p = window.location.pathname.toLowerCase();
@@ -19047,6 +19188,16 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
       }
     }
 
+    /* A staff / script-test mail is waiting for YOUR answer (2000.372): nothing
+     * below may play, heal, travel or log out. See HOLD UNTIL A CHECK IS ANSWERED. */
+    if (checkHeld()) {
+      try { checkLowHp(); } catch(_){}
+      try { await staffMailWhileHeld(); } catch(e) { console.warn(APP_TAG, '[MAIL] held check', e); }
+      try { checkSqlCheck(); } catch(_){}   // a check on the page itself still alerts
+      setStatus(checkHoldText());
+      schedLoop(3000 + Math.floor(Math.random() * 2000)); return;
+    }
+
     /* === HEALTH RUNS FIRST, AND ALMOST UNCONDITIONALLY (2000.303) ===
      *
      * checkHealth() lives near the BOTTOM of this function, behind about twenty
@@ -19333,6 +19484,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
       // The decision (gap, icon gate, unread fast-poll, backstop) is mailPollDecide (2000.355).
       if (mailPollDecide(false)) {
         try { await checkMail(); } catch(e) { console.warn(APP_TAG, '[MAIL] check threw', e); }
+        if (checkHeld()) { schedLoop(1000); return; }   // it found a check: stop here (2000.372)
         if (localStorage.getItem(LS_PEND_DTM) || localStorage.getItem(LS_PEND_OC)) { schedLoop(500); return; }
       }
     }
@@ -19645,7 +19797,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     return { __VIEWSTATE: doc.getElementById('__VIEWSTATE')?.value || '', __VIEWSTATEGENERATOR: doc.getElementById('__VIEWSTATEGENERATOR')?.value || '', __EVENTVALIDATION: doc.getElementById('__EVENTVALIDATION')?.value || '' };
   }
   async function psDoc(url, body) {
-    if (isHalted()) throw new Error('halted');
+    if ((isHalted() || checkHeld())) throw new Error('halted');
     const opt = { credentials: 'include', cache: 'no-cache' };
     if (body) { opt.method = 'POST'; opt.headers = { 'Content-Type': 'application/x-www-form-urlencoded' }; opt.body = body; }
     const r = await fetch(url, opt);
@@ -19681,7 +19833,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
   }
   function psLog(m) { console.log(`${APP_TAG}[PRESEARCH] ${m}`); }
   async function maybePreSearch() {
-    if (!cfg.preSearchOn || _psBusy || isHalted() || !tabs.isMaster || st.inJail) return;
+    if (!cfg.preSearchOn || _psBusy || (isHalted() || checkHeld()) || !tabs.isMaster || st.inJail) return;
     const names = psNames();
     if (!names.length) return;
     const s = psJ(LS_PS_STATE);
@@ -20114,6 +20266,7 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     try { cheyLearnFromOc(); } catch(_){}
     buildUI();
     try { killHoldBar(); } catch(_){}
+    try { checkHoldInit(); } catch(e) { console.warn(APP_TAG, '[CHECK]', e); }   // 2000.372
     try { killShotRead(); } catch(e) { console.warn(APP_TAG, '[KILL] shots', e); }
     try { softBanBar(); } catch(_){}   // 2000.363
     try { psPaint(); } catch(_){}
