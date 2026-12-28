@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.375
+// @version      2000.376
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.375
+/*  Jarvis Bot 2000.376
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -442,7 +442,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.375';
+  const APP_VERSION = '2000.376';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -11291,6 +11291,7 @@ try { (function () {
   function garHereCity() { return (getCurCity() || '').split(' - ')[0].trim().toLowerCase(); }
   // Fail open: unknown current city or no readable location → treat the car as here.
   function garCarHere(info, here) { return !here || !info.city || info.city === here; }
+  let _crushRead = 0;    // the crusher queue is being read from this document
   let _garClickAt = 0;   // a garage button/link was clicked on THIS document and the page has not come back yet
   const GAR_ANSWER_MS = 12000;
   function garClick(btn, sig, what, act, infos) {
@@ -11430,14 +11431,30 @@ try { (function () {
         if (st.crusherOwned !== true) { st.crusherOwned = true; saveSt(); }
 
         const fullUntil = parseInt(localStorage.getItem(LS_CRUSH_FULL)||'0',10);
-        const crushPaused = fullUntil > Date.now();
+        let crushPaused = fullUntil > Date.now();
         if (fullUntil > 0 && !crushPaused) localStorage.removeItem(LS_CRUSH_FULL);
 
-        if (!crushPaused) {
+        {
           const pick = local.find(({ info }) =>
             info.cb && info.name && isCrushCar(info.name)
             && info.parsed && info.dmg > 0 && !isGifted(garKey(info)) && !garSkipped(garKey(info)));
-          if (pick) {
+          /* Queue was full, but a car is waiting: look at the queue instead of sitting
+           * out the hour (2000.376). One background read per garage check, never in
+           * the pass the game itself just said "full" in. */
+          if (pick && crushPaused && !pass.crushRead && fullUntil - CRUSH_FULL_PAUSE < pass.start) {
+            pass.crushRead = now; garSavePass(pass);
+            _crushRead = 1;
+            crusherSlots().then(n => {
+              if (n > 0) localStorage.removeItem(LS_CRUSH_FULL);
+              console.log(`${APP_TAG}[GARAGE] Crusher queue: ${n === null ? 'could not be read — keeping the 1h wait' : n > 0 ? n + ' free — topping up' : 'still full'}`);
+            }).catch(() => {}).then(() => { _crushRead = 0; });
+          }
+          if (pick && _crushRead && now - pass.crushRead < 10000) {
+            st.acting = false; st.action = ''; GM_setValue('cbActStart',0);
+            setStatus('♻️ Checking the crusher queue');
+            return true;
+          }
+          if (pick && !crushPaused) {
             untickAll();
             pick.info.cb.checked = true;
             if (tickedCount() === 1) return garClick(crushBtn, sig, `Crushing ${pick.info.name} (page ${pager.cur})`, 'crush', [pick.info]);
@@ -20109,7 +20126,9 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
     const rows = [...table.querySelectorAll('tr')].filter(r => !r.classList.contains('NewGridTitle') && !r.querySelector('th') && r.cells.length >= 3)
       .map(r => { const c = i => (r.cells[i].textContent || '').trim(); const s = parseFloat(c(2).replace(/[^0-9.]/g, ''));
         return { car: c(0), prog: parseFloat(c(1).replace('%', '')) || 0, scrap: Number.isFinite(s) ? s : null }; }).filter(r => r.car);
-    const v = { at: Date.now(), rows, cap: t('ctl00_main_lblCrusherCapacity'), bal: t('ctl00_main_lblCrusherScrapBalance') };
+    // "Crusher queue size: 3/5" and "Daily crusher capacity: 7/25" (wording from 4.20.324)
+    const pair = re => { const m = ((doc.body && doc.body.textContent) || '').replace(/\s+/g, ' ').match(re); return m ? [parseInt(m[1], 10), parseInt(m[2], 10)] : null; };
+    const v = { at: Date.now(), rows, queue: pair(/Crusher queue size\s*:?\s*(\d+)\s*\/\s*(\d+)/i), daily: pair(/Daily crusher capacity\s*:?\s*(\d+)\s*\/\s*(\d+)/i), cap: t('ctl00_main_lblCrusherCapacity'), bal: t('ctl00_main_lblCrusherScrapBalance') };
     for (let i = rows.length - 1; i >= 0; i--) if (rows[i].prog < 100 || rows[i].scrap === null) { v.active = i; break; }
     const a = v.active === undefined ? null : rows[v.active];
     const old = opJ(LS_CRVIEW, {}).sample;   // first progress seen for this car → its speed
@@ -20128,6 +20147,16 @@ ${st.player||'?'} | couldn't hold <b>${esc(hotCity)}</b> selected on the page �
       opSet(LS_CRVIEW, v);
       return '';
     } catch(e) { return 'Could not load the Business page.'; }
+  }
+  // Free crusher places right now; null = could not tell.
+  async function crusherSlots() {
+    if (await crusherFetch()) return null;
+    const v = opJ(LS_CRVIEW, null);
+    if (!v || v.none || !v.queue) {
+      if (v && !v.none) console.warn(APP_TAG, `[CRUSHER] queue size not found on business.aspx (capacity label: "${v.cap || ''}")`);
+      return null;
+    }
+    return Math.max(0, Math.min(v.queue[1] - v.queue[0], v.daily ? v.daily[1] - v.daily[0] : Infinity));
   }
   async function crusherShow(force) {
     const body = _shadow && _shadow.querySelector('#jb-crusher-body');
