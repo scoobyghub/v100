@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.373
+// @version      2000.374
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.373
+/*  Jarvis Bot 2000.374
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -442,7 +442,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.373';
+  const APP_VERSION = '2000.374';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -11135,7 +11135,8 @@ try { (function () {
   const CARS = [
     { name:'Bentley Arnage',        def:'OC',    locked:true },
     { name:'Audi RS6 Avant',        def:'OC',    locked:true },
-    { name:'Bugatti Chiron SS',     def:'Manual', locked:true, manual:true },
+    // Kept unless YOU pick Crush; never sold, whatever happens (2000.374).
+    { name:'Bugatti Chiron SS',     def:'Manual', keepOrCrush:true },
     { name:'Bentley Continental',   def:'Crush' },
     { name:'Lamborghini Aventador', def:'Crush' },
     { name:'Lamborghini Huracan',   def:'Crush' },
@@ -11159,12 +11160,13 @@ try { (function () {
     const known = CARS.find(c => _normCar(c.name) === n);
     if (known && known.locked) return known.def;
     const ov = st.carCats||{};
-    for (const [k,v] of Object.entries(ov)) if (_normCar(k) === n) return v;
+    for (const [k,v] of Object.entries(ov)) if (_normCar(k) === n) return (known && known.keepOrCrush && v !== 'Crush') ? known.def : v;
     return known ? known.def : null;
   }
   function isOcCar(n) { return carCat(n) === 'OC'; }
   function isCrushCar(n) { return carCat(n) === 'Crush'; }
-  function isManualCar(n) { const k = CARS.find(c => _normCar(c.name) === _normCar(n)); return !!(k && k.manual); }
+  function isManualCar(n) { return carCat(n) === 'Manual'; }
+  function neverSell(n) { const k = CARS.find(c => _normCar(c.name) === _normCar(n)); return !n || !!(k && (k.keepOrCrush || k.locked)); }
 
   function escRe(s) { return String(s||'').replace(/[.*+?^${}()|[\]\\]/g,'\\$&'); }
 
@@ -11174,10 +11176,15 @@ try { (function () {
     let name = '';
     const hit = CARS.slice().sort((a,b)=>b.name.length-a.name.length).find(c => new RegExp(`(^|\\b)${escRe(c.name)}($|\\b)`,'i').test(txt));
     if (hit) name = hit.name;
+    else if (/chiron/i.test(txt)) name = 'Bugatti Chiron SS';   // any spelling — it must never be sold as an unknown car
     else { for (const cell of cells) { const t = (cell.textContent||'').replace(/\s+/g,' ').trim(); if(!t||/^\d+%$/.test(t)||/^\$?[\d,]+$/.test(t)||/^(sell|repair|crush|location|value|damage)$/i.test(t)||cell.querySelector('input[type="checkbox"]')) continue; name = t; break; } }
+    /* Damage from its OWN cell (2000.374). It was matched on the whole row's text,
+     * where the cells run together: "$58,170" + "0%" reads "$58,1700%" → 700 → an
+     * undamaged car taken as 100% damaged. */
     let dmg = 0;
-    const pm = txt.match(/(\d{1,3})\s*%/);
-    if (pm) dmg = Math.max(0, Math.min(100, parseInt(pm[1],10)||0));
+    const pctOf = c => ((c && c.textContent) || '').replace(/\s+/g,'').match(/^(\d{1,3}(?:[.,]\d+)?)%$/);
+    const pm = pctOf(cells[4]) || cells.map(pctOf).find(Boolean) || null;
+    if (pm) dmg = Math.max(0, Math.min(100, parseFloat(pm[1].replace(',','.'))||0));
     // children[5] = "City - Country" (4.20.324). Anything not shaped like that → '' (fail open).
     const lm = ((cells[5] && cells[5].textContent) || '').replace(/\s+/g,' ').trim().match(/^([A-Za-z][A-Za-z .'’]*?)\s+-\s+[A-Za-z]/);
     const city = lm ? lm[1].trim().toLowerCase() : '';
@@ -11186,25 +11193,28 @@ try { (function () {
 
   // Gifted model cooldown
   const LS_GIFT_PRE = 'cbGifted_';
-  const LS_CRUSH_NAME = 'cbPendCrush';
   const LS_CRUSH_FULL = 'cbCrushFull';
-  const LS_CRUSH_LOOP = 'cbCrushLoop';
   const CRUSH_ERR_RE = /you can only crush cars that you stole yourself/i;
-  const CRUSH_FULL_RE = /crusher queue full|daily capacity reached/i;
+  const CRUSH_FULL_RE = /crusher queue full|daily capacity reached|no cars were sent/i;
+  const CRUSH_UNDAMAGED_RE = /only crush damaged cars/i;
+  const GAR_WAIT_RE = /\b(?:wait|too (?:fast|quick)|slow down)\b/i;
   const CRUSH_FULL_PAUSE = 60*60*1000;
-  const GIFT_CD = 30*60*1000;
-  const CRUSH_LOOP_MAX = 3;
+  const GIFT_CD = 24*60*60*1000;   // per CAR since 2000.374 (was per model, 30 min)
 
   function _giftKey() { return LS_GIFT_PRE+(st.player||'unknown'); }
   function getGifts() { try { return JSON.parse(localStorage.getItem(_giftKey())||'{}'); } catch(_) { return {}; } }
   function saveGifts(o) { const now = Date.now(), c = {}; for(const [k,v] of Object.entries(o)) if(typeof v==='number'&&v>now) c[k]=v; try{localStorage.setItem(_giftKey(),JSON.stringify(c));}catch(_){} }
   function markGifted(n) { if(!n)return; const o=getGifts(); o[n]=Date.now()+GIFT_CD; saveGifts(o); }
+  /* Keys are one car's own row text, not its model: one gifted Aventador used to
+   * stop — and in the sell window SELL — every other Aventador for 30 min. */
+  function garKey(info) { return String(info.txt||'').toLowerCase(); }
+  function garSkip(k, ms) { if(!k)return; const o=getGifts(); o['skip:'+k]=Date.now()+ms; saveGifts(o); }
+  function garSkipped(k) { return isGifted('skip:'+k); }
   function isGifted(n) { if(!n)return false; const o=getGifts(); const u=o[n]; return typeof u==='number'&&u>Date.now(); }
 
   function disableCrusher(reason) {
     st.crusherOwned = false; st.crusher = false; saveSt();
     try { repaintRibbon(); } catch(_){}
-    localStorage.removeItem(LS_CRUSH_NAME); localStorage.removeItem(LS_CRUSH_LOOP);
     tgMsg('crusher', `⚙️ <b>Crusher Off</b>\n${st.player||'?'} | ${reason}`);
   }
 
@@ -11226,10 +11236,9 @@ try { (function () {
    * page by its pager link when there is nothing left to do here, finish when
    * there are no more pages. State lives in localStorage (a page lives
    * seconds). A pass is time-boxed (GARAGE_PASS_MS) so it can never hold the
-   * loop, and the same-cars check stops a postback that did nothing from
-   * being re-sent in a loop. */
+   * loop, and a car whose action did nothing is set aside (garReadAnswer). */
   const LS_GAR_PASS = 'cbGaragePass';      // {start, want, seen}
-  const LS_GAR_SIG  = 'cbGarageActSig';    // {sig, at} — cars on the page when we last acted
+  const LS_GAR_SIG  = 'cbGarageActSig';    // {sig, at, act, name, keys} — what we last did, until answered
   const GARAGE_PASS_MS = 3 * 60 * 1000;
   /* NIGHTLY FULL PASS + SELL WINDOW (2000.362, as 4.20.324).
    * Once per game night, inside 23:45–00:30 Amsterdam time, one pass walks EVERY
@@ -11283,14 +11292,44 @@ try { (function () {
   function garHereCity() { return (getCurCity() || '').split(' - ')[0].trim().toLowerCase(); }
   // Fail open: unknown current city or no readable location → treat the car as here.
   function garCarHere(info, here) { return !here || !info.city || info.city === here; }
-  function garClick(btn, sig, what) {
-    if (sig) { try { localStorage.setItem(LS_GAR_SIG, JSON.stringify({ sig, at: Date.now() })); } catch(_){} }
+  let _garClickAt = 0;   // a garage button/link was clicked on THIS document and the page has not come back yet
+  const GAR_ANSWER_MS = 12000;
+  function garClick(btn, sig, what, act, infos) {
+    if (sig) { try { localStorage.setItem(LS_GAR_SIG, JSON.stringify({ sig, at: Date.now(), act, name: infos[0].name, keys: infos.map(garKey) })); } catch(_){} }
+    _garClickAt = Date.now();
     console.log(`${APP_TAG}[GARAGE] ${what}`);
     btn.click();
     // No navigation: the postback reloads the garage, which carries on the pass.
     // If the page somehow survives, release the guard so the next tick can look again.
     setTimeout(() => { st.acting = false; st.action = ''; GM_setValue('cbActStart',0); }, 500 + Math.floor(Math.random()*400));
     return true;
+  }
+
+  /* READ THE GAME'S ANSWER TO OUR LAST CLICK (2000.374).
+   * The "same cars" check used to run first and END the pass, so a refusal
+   * ("you can only crush cars that you stole yourself", queue full) was never
+   * read: the car was not remembered, the same one was tried again every pass,
+   * and page 2 onwards was never reached (Chef: 74 times in two days).
+   * Now the answer is read ONCE on the first page that comes back — whichever
+   * page that is — and only the refused car is set aside. */
+  function garReadAnswer() {
+    let last = null; try { last = JSON.parse(localStorage.getItem(LS_GAR_SIG) || 'null'); } catch(_){}
+    if (!last || !last.keys || Date.now() - (last.at||0) > 60000) return null;
+    if (last.read) return last;
+    const el = document.getElementById('ctl00_lblMsg');
+    last.read = true; last.msg = ((el && el.textContent) || '').replace(/\s+/g,' ').trim().slice(0,160);
+    const m = last.msg;
+    if (last.act === 'crush') {
+      if (CRUSH_FULL_RE.test(m)) { last.known = 'crusher full'; localStorage.setItem(LS_CRUSH_FULL, String(Date.now()+CRUSH_FULL_PAUSE)); }
+      else if (CRUSH_ERR_RE.test(m)) {
+        last.known = 'not stolen by you'; last.keys.forEach(markGifted);
+        tgMsg('crusher', `🚫 <b>Crusher Reject</b>\n${st.player||'?'} | ${last.name} (gifted)`);
+      } else if (CRUSH_UNDAMAGED_RE.test(m)) { last.known = 'not damaged'; last.keys.forEach(k => garSkip(k, GIFT_CD)); }
+    }
+    if (!last.known && GAR_WAIT_RE.test(m)) last.wait = true;
+    if (last.known) console.log(`${APP_TAG}[GARAGE] ${last.name}: ${last.known}`);
+    try { localStorage.setItem(LS_GAR_SIG, JSON.stringify(last)); } catch(_){}
+    return last;
   }
 
   function doGarage() {
@@ -11304,11 +11343,21 @@ try { (function () {
     const table = document.getElementById('ctl00_main_gvCars');
     if (!table) { garEndPass('no car table'); return false; }
 
+    // Our click has not come back yet: clicking again would cancel it.
+    if (_garClickAt) {
+      if (now - _garClickAt < GAR_ANSWER_MS) { setStatus('🚗 Garage — waiting for the page to update'); return true; }
+      _garClickAt = 0;
+      console.warn(`${APP_TAG}[GARAGE] No answer from the game ${GAR_ANSWER_MS/1000}s after a click — stopping this pass`);
+      localStorage.removeItem(LS_GAR_SIG); garEndPass('no answer'); return false;
+    }
+
     const pager = garagePager(table);
+    const last = garReadAnswer();
     if (!pass) {
       // A pass starts. Stamp lastGarage now too, so a pass that keeps being
       // interrupted cannot restart every tick once it times out.
-      pass = { start: now, want: pager.cur, seen: 0 };
+      pass = { start: now, want: 1, seen: 0 };
+      const first = pager.cur > 1 && pager.links.find(x => x.n === 1);
       if (nightOwed) {
         pass.full = true;
         try { localStorage.setItem(LS_GAR_NIGHT, garNightKey()); } catch(_){}
@@ -11316,41 +11365,45 @@ try { (function () {
       }
       st.lastGarage = now; saveSt();
       garSavePass(pass);
+      if (first) {
+        st.acting = true; st.action = 'garage'; GM_setValue('cbActStart', now);
+        return garClick(first.a, '', `Starting at page 1 (was on ${pager.cur})`);
+      }
     }
 
     // The postback after an action may come back on another page — return to ours.
     if (pass.want > pager.cur) {
-      const back = pager.links.find(x => x.n === pass.want);
+      // The nearest link towards it: past page 10 the pager only offers "...".
+      const back = pager.links.filter(x => x.n > pager.cur && x.n <= pass.want).sort((a, b) => b.n - a.n)[0];
       if (back) {
         st.acting = true; st.action = 'garage'; GM_setValue('cbActStart', now);
-        return garClick(back.a, '', `Back to page ${pass.want} (postback landed on ${pager.cur})`);
+        return garClick(back.a, '', `Back towards page ${pass.want} (now on ${pager.cur})`);
       }
       console.warn(`${APP_TAG}[GARAGE] No link back to page ${pass.want} from page ${pager.cur} — carrying on from here`);
     }
     pass.want = pager.cur; pass.seen = Math.max(pass.seen || 0, pager.cur); garSavePass(pass);
 
-    const rows = [...table.querySelectorAll('tr')].slice(1);
-    const carRows = rows.filter(r => r.querySelector('input[type="checkbox"]'));
+    // Header (with or without a "select all" box) and pager rows are not cars.
+    const carRows = [...table.querySelectorAll('tr')].slice(1)
+      .filter(r => r.querySelector('input[type="checkbox"]') && !r.querySelector('th, td[colspan]') && !r.classList.contains('NewGridTitle'));
 
-    // Same-cars check: the cars we just acted on are still here.
     const sig = carRows.map(r => readRow(r).txt).join('|');
-    if (carRows.length) {
-      let last = null; try { last = JSON.parse(localStorage.getItem(LS_GAR_SIG) || 'null'); } catch(_){}
-      const since = last ? now - (last.at || 0) : Infinity;
-      if (last && last.sig === sig && since < 30000) {
-        if (since < 6000) { setStatus('🚗 Garage — waiting for the page to update'); return true; }
-        localStorage.removeItem(LS_GAR_SIG);
-        console.warn(`${APP_TAG}[GARAGE] Same cars ${Math.round(since/1000)}s after acting on page ${pager.cur} — the postback did nothing, stopping this pass`);
-        garEndPass('postback did nothing'); return false;
+    const errEl = document.getElementById('ctl00_lblMsg');
+    const errTxt = (errEl && errEl.classList.contains('TMNErrorFont')) ? (errEl.textContent||'').trim() : '';
+    if (last && last.wait && last.sig === sig) {
+      localStorage.removeItem(LS_GAR_SIG); garEndPass(`game message: ${last.msg}`); return false;
+    }
+    if (last && last.sig === sig) {
+      // Same cars after acting: nothing happened. Set those cars aside and carry on
+      // with the rest and the next pages. No message = maybe just cut off → try next pass.
+      if (!last.known) {
+        last.keys.forEach(k => garSkip(k, last.msg ? 6*3600000 : 20*60000));
+        console.warn(`${APP_TAG}[GARAGE] ${last.act} did nothing for ${last.name}${last.keys.length > 1 ? ' +' + (last.keys.length-1) : ''} (page ${pager.cur}) — game said: ${last.msg || 'nothing'}. Skipping it and carrying on`);
       }
+    } else if (errTxt && !last) {
+      garEndPass(`game message: ${errTxt.slice(0,80)}`); return false;
     }
-
-    // Blocking error gate
-    { const errEl = document.getElementById('ctl00_lblMsg');
-      const errTxt = (errEl && errEl.classList.contains('TMNErrorFont')) ? (errEl.textContent||'').trim() : '';
-      const isKnown = errTxt && (CRUSH_ERR_RE.test(errTxt) || CRUSH_FULL_RE.test(errTxt));
-      if (errTxt && !isKnown) { localStorage.removeItem(LS_CRUSH_NAME); garEndPass(`game message: ${errTxt.slice(0,80)}`); return false; }
-    }
+    localStorage.removeItem(LS_GAR_SIG);   // answered
 
     const here = garHereCity();
     const infos = carRows.map(r => ({ row: r, info: readRow(r) }));
@@ -11367,36 +11420,15 @@ try { (function () {
     if (st.crusher && st.crusherOwned !== false) {
       const crushBtn = document.getElementById('ctl00_main_btnSendtoCrusher');
       const usable = crushBtn && !crushBtn.disabled && !crushBtn.hasAttribute('disabled');
-      if (!usable) { disableCrusher(crushBtn ? 'button disabled' : 'button missing'); }
+      if (!usable) {
+        /* Switching the crusher off also lets crushable cars be SOLD, so it takes
+         * real evidence: a page with its other buttons. A known owner's greyed-out
+         * button is only a pause. */
+        if (crushBtn && st.crusherOwned === true) localStorage.setItem(LS_CRUSH_FULL, String(Date.now()+CRUSH_FULL_PAUSE));
+        else if (document.getElementById('ctl00_main_btnSellSelected') && carRows.length) disableCrusher(crushBtn ? 'button disabled' : 'button missing');
+      }
       else {
-        if (st.crusherOwned !== true) { st.crusherOwned = true; saveSt(); localStorage.removeItem(LS_CRUSH_LOOP); }
-
-        // Error recovery
-        try {
-          const errMsg = document.getElementById('ctl00_lblMsg');
-          const msgTxt = errMsg ? (errMsg.textContent||'').trim() : '';
-          const pendName = localStorage.getItem(LS_CRUSH_NAME);
-          if (msgTxt && CRUSH_FULL_RE.test(msgTxt)) {
-            localStorage.setItem(LS_CRUSH_FULL, String(Date.now()+CRUSH_FULL_PAUSE));
-            localStorage.removeItem(LS_CRUSH_LOOP); localStorage.removeItem(LS_CRUSH_NAME);
-            if (st.crusherOwned !== true) { st.crusherOwned = true; saveSt(); }
-          } else if (pendName) {
-            if (msgTxt && CRUSH_ERR_RE.test(msgTxt)) {
-              if (st.crusherOwned !== true) { st.crusherOwned = true; saveSt(); }
-              localStorage.removeItem(LS_CRUSH_LOOP);
-              markGifted(pendName);
-              tgMsg('crusher', `🚫 <b>Crusher Reject</b>\n${st.player||'?'} | ${pendName} (gifted)`);
-            } else if (msgTxt) {
-              const isErr = errMsg && errMsg.classList.contains('TMNErrorFont') && /crusher/i.test(msgTxt);
-              if (isErr && st.crusherOwned !== true) {
-                const cnt = parseInt(localStorage.getItem(LS_CRUSH_LOOP)||'0',10)+1;
-                localStorage.setItem(LS_CRUSH_LOOP, String(cnt));
-                if (cnt >= CRUSH_LOOP_MAX) { disableCrusher(`${CRUSH_LOOP_MAX} fails`); localStorage.removeItem(LS_CRUSH_NAME); garEndPass('crusher failing'); return false; }
-              } else { localStorage.removeItem(LS_CRUSH_LOOP); if(st.crusherOwned!==true){st.crusherOwned=true;saveSt();} }
-            } else { localStorage.removeItem(LS_CRUSH_LOOP); if(st.crusherOwned!==true){st.crusherOwned=true;saveSt();} }
-            localStorage.removeItem(LS_CRUSH_NAME);
-          }
-        } catch(_) { localStorage.removeItem(LS_CRUSH_NAME); }
+        if (st.crusherOwned !== true) { st.crusherOwned = true; saveSt(); }
 
         const fullUntil = parseInt(localStorage.getItem(LS_CRUSH_FULL)||'0',10);
         const crushPaused = fullUntil > Date.now();
@@ -11404,16 +11436,12 @@ try { (function () {
 
         if (!crushPaused) {
           const pick = local.find(({ info }) =>
-            info.cb && info.name && !isManualCar(info.name) && isCrushCar(info.name) && !isOcCar(info.name)
-            && info.parsed && info.dmg > 0 && !isGifted(info.name));
+            info.cb && info.name && isCrushCar(info.name)
+            && info.parsed && info.dmg > 0 && !isGifted(garKey(info)) && !garSkipped(garKey(info)));
           if (pick) {
             untickAll();
             pick.info.cb.checked = true;
-            if (tickedCount() !== 1) { localStorage.removeItem(LS_CRUSH_NAME); }
-            else {
-              try { localStorage.setItem(LS_CRUSH_NAME, pick.info.name); } catch(_){}
-              return garClick(crushBtn, sig, `Crushing ${pick.info.name} (page ${pager.cur})`);
-            }
+            if (tickedCount() === 1) return garClick(crushBtn, sig, `Crushing ${pick.info.name} (page ${pager.cur})`, 'crush', [pick.info]);
           }
         }
       }
@@ -11422,40 +11450,37 @@ try { (function () {
     // Sell remaining (current city only) — inside the night window when that is on.
     untickAll();
     const noOwn = st.crusherOwned === false;
-    let sellCt = 0;
+    const selling = [];
     const sellOk = garSellOk();
     if (!sellOk && !pass.sellHeldLogged) {
       pass.sellHeldLogged = true; garSavePass(pass);
       console.log(`${APP_TAG}[GARAGE] Not selling — selling is held to 23:45–00:30 game time (Settings → Assets → Garage)`);
     }
     if (sellOk) local.forEach(({ info }) => {
-      if (!info.cb) return;
-      if (isOcCar(info.name) || isManualCar(info.name)) return;
-      if (isCrushCar(info.name)) {
-        if (isGifted(info.name) || noOwn) { info.cb.checked = true; sellCt++; }
-        return;
-      }
-      info.cb.checked = true; sellCt++;
+      if (!info.cb || neverSell(info.name) || isOcCar(info.name) || isManualCar(info.name)) return;
+      if (garSkipped(garKey(info))) return;
+      if (isCrushCar(info.name) && !isGifted(garKey(info)) && !noOwn) return;
+      info.cb.checked = true; selling.push(info);
     });
-    if (sellCt > 0) {
+    if (selling.length) {
       const sellBtn = document.getElementById('ctl00_main_btnSellSelected');
       /* No snapshotXP here: selling cars earns NO XP (confirmed by the user,
        * 2000.246). Claiming the next reading for it would have credited garage
        * with whatever the following crime or bust earned — and with the no-XP
        * limiter on, garage would eventually disable itself for "gaining no XP",
        * which was never a fault. */
-      if (sellBtn) return garClick(sellBtn, sig, `Selling ${sellCt} car(s) (page ${pager.cur})`);
+      if (sellBtn) return garClick(sellBtn, sig, `Selling ${selling.length} car(s) (page ${pager.cur})`, 'sell', selling);
       untickAll();
     }
 
     // Repair VIP (current city only)
     for (const { info } of local) {
-      if (info.cb && isOcCar(info.name) && info.dmg > 0) {
+      if (info.cb && isOcCar(info.name) && info.dmg > 0 && !garSkipped(garKey(info))) {
         untickAll();
         info.cb.checked = true;
         if (tickedCount() !== 1) continue;
         const repBtn = document.getElementById('ctl00_main_btnRepair');
-        if (repBtn) return garClick(repBtn, sig, `Repairing ${info.name} (page ${pager.cur})`);
+        if (repBtn) return garClick(repBtn, sig, `Repairing ${info.name} (page ${pager.cur})`, 'repair', [info]);
       }
     }
     untickAll();
@@ -13275,7 +13300,10 @@ try { (function () {
                 <div style="color:var(--jb-danger);font-weight:600;text-align:center" title="Sell immediately">Sell</div>
                 ${CARS.map(car => {
                   const sid = car.name.replace(/[^A-Za-z0-9]/g,'');
-                  if (car.manual) return `<div style="color:var(--jb-text-ter);font-style:italic">${car.name} 🔧</div><div style="grid-column:2/span 3;text-align:center;color:var(--jb-text-ter);font-size:9px">Manual only</div>`;
+                  if (car.keepOrCrush) { const c = carCat(car.name); return `<div style="color:var(--jb-text)" title="Never sold automatically. Crush: sent to your crusher once damaged. Keep: left alone.">${car.name}</div>
+                    <label style="text-align:center;font-size:9px"><input type="radio" name="jb-cc-${sid}" data-car="${car.name}" value="Manual" ${c!=='Crush'?'checked':''}> Keep</label>
+                    <div style="text-align:center"><input type="radio" name="jb-cc-${sid}" data-car="${car.name}" value="Crush" ${c==='Crush'?'checked':''}></div>
+                    <div style="text-align:center;color:var(--jb-text-ter)">—</div>`; }
                   const cat = car.locked ? car.def : ((st.carCats && st.carCats[car.name]) || car.def);
                   const dis = car.locked ? 'disabled' : '';
                   const lock = car.locked ? ' 🔒' : '';
@@ -14816,7 +14844,7 @@ try { (function () {
     _shadow.querySelector('#jb-garage-int').addEventListener('change', e => { const m = Math.max(1,Math.min(120,parseInt(e.target.value,10)||30)); e.target.value = m; cfg.garageInt = m*60; GM_setValue('cbGarageInt',cfg.garageInt); });
 
     _shadow.querySelector('#jb-crush-reset').addEventListener('click', () => {
-      st.crusherOwned = null; saveSt(); localStorage.removeItem(LS_CRUSH_LOOP);
+      st.crusherOwned = null; saveSt(); localStorage.removeItem(LS_CRUSH_FULL);
       const cb = _shadow.querySelector('#jb-crusher'); if(cb) cb.disabled = false;
       const stEl = _shadow.querySelector('#jb-crush-st'); if(stEl) stEl.textContent = 'Unknown';
     });
@@ -14838,7 +14866,7 @@ try { (function () {
         if (!st.carCats) st.carCats = {};
         st.carCats[carName] = category;
         saveSt();
-        setStatus(`${carName} → ${category}`);
+        setStatus(`${carName} → ${category === 'Manual' ? 'Keep' : category}`);
       });
     });
 
