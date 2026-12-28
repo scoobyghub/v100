@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.374
+// @version      2000.375
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.374
+/*  Jarvis Bot 2000.375
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -442,7 +442,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.374';
+  const APP_VERSION = '2000.375';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -11135,8 +11135,8 @@ try { (function () {
   const CARS = [
     { name:'Bentley Arnage',        def:'OC',    locked:true },
     { name:'Audi RS6 Avant',        def:'OC',    locked:true },
-    // Kept unless YOU pick Crush; never sold, whatever happens (2000.374).
-    { name:'Bugatti Chiron SS',     def:'Manual', keepOrCrush:true },
+    // Sold ONLY if you pick Sell — a refused or uncrushable one is kept (2000.375).
+    { name:'Bugatti Chiron SS',     def:'Crush', sellIfPicked:true },
     { name:'Bentley Continental',   def:'Crush' },
     { name:'Lamborghini Aventador', def:'Crush' },
     { name:'Lamborghini Huracan',   def:'Crush' },
@@ -11160,13 +11160,12 @@ try { (function () {
     const known = CARS.find(c => _normCar(c.name) === n);
     if (known && known.locked) return known.def;
     const ov = st.carCats||{};
-    for (const [k,v] of Object.entries(ov)) if (_normCar(k) === n) return (known && known.keepOrCrush && v !== 'Crush') ? known.def : v;
+    for (const [k,v] of Object.entries(ov)) if (_normCar(k) === n && v !== 'Manual') return v;   // 'Manual' = 2000.374's short-lived Keep
     return known ? known.def : null;
   }
   function isOcCar(n) { return carCat(n) === 'OC'; }
   function isCrushCar(n) { return carCat(n) === 'Crush'; }
-  function isManualCar(n) { return carCat(n) === 'Manual'; }
-  function neverSell(n) { const k = CARS.find(c => _normCar(c.name) === _normCar(n)); return !n || !!(k && (k.keepOrCrush || k.locked)); }
+  function neverSell(n) { const k = CARS.find(c => _normCar(c.name) === _normCar(n)); return !n || !!(k && (k.locked || (k.sellIfPicked && carCat(n) !== 'Sell'))); }
 
   function escRe(s) { return String(s||'').replace(/[.*+?^${}()|[\]\\]/g,'\\$&'); }
 
@@ -11457,7 +11456,7 @@ try { (function () {
       console.log(`${APP_TAG}[GARAGE] Not selling — selling is held to 23:45–00:30 game time (Settings → Assets → Garage)`);
     }
     if (sellOk) local.forEach(({ info }) => {
-      if (!info.cb || neverSell(info.name) || isOcCar(info.name) || isManualCar(info.name)) return;
+      if (!info.cb || neverSell(info.name) || isOcCar(info.name)) return;
       if (garSkipped(garKey(info))) return;
       if (isCrushCar(info.name) && !isGifted(garKey(info)) && !noOwn) return;
       info.cb.checked = true; selling.push(info);
@@ -13300,11 +13299,7 @@ try { (function () {
                 <div style="color:var(--jb-danger);font-weight:600;text-align:center" title="Sell immediately">Sell</div>
                 ${CARS.map(car => {
                   const sid = car.name.replace(/[^A-Za-z0-9]/g,'');
-                  if (car.keepOrCrush) { const c = carCat(car.name); return `<div style="color:var(--jb-text)" title="Never sold automatically. Crush: sent to your crusher once damaged. Keep: left alone.">${car.name}</div>
-                    <label style="text-align:center;font-size:9px"><input type="radio" name="jb-cc-${sid}" data-car="${car.name}" value="Manual" ${c!=='Crush'?'checked':''}> Keep</label>
-                    <div style="text-align:center"><input type="radio" name="jb-cc-${sid}" data-car="${car.name}" value="Crush" ${c==='Crush'?'checked':''}></div>
-                    <div style="text-align:center;color:var(--jb-text-ter)">—</div>`; }
-                  const cat = car.locked ? car.def : ((st.carCats && st.carCats[car.name]) || car.def);
+                  const cat = carCat(car.name);
                   const dis = car.locked ? 'disabled' : '';
                   const lock = car.locked ? ' 🔒' : '';
                   const sty = car.locked ? 'color:var(--jb-text-ter);font-style:italic' : 'color:var(--jb-text)';
@@ -14866,7 +14861,7 @@ try { (function () {
         if (!st.carCats) st.carCats = {};
         st.carCats[carName] = category;
         saveSt();
-        setStatus(`${carName} → ${category === 'Manual' ? 'Keep' : category}`);
+        setStatus(`${carName} → ${category}`);
       });
     });
 
