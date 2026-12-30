@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.376
+// @version      2000.377
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.376
+/*  Jarvis Bot 2000.377
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -442,7 +442,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.376';
+  const APP_VERSION = '2000.377';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -1818,7 +1818,7 @@ try { (function () {
     // 2000.362 (as 4.20.324): pages per normal garage pass, and selling held to
     // the 23:45–00:30 game-time window (crush and VIP repair still run any time).
     garageMaxPages: GM_getValue('cbGarageMaxPages', 4),
-    garageSellNight: GM_getValue('cbGarageSellNight', true),
+    garageSellNight: GM_getValue('cbGarageSellNight', false),
     minHealth:   GM_getValue('cbMinHealth', 90),
     targetHealth:GM_getValue('cbTargetHealth', 100),
     // No-XP streak limiter: if an action yields no XP this many attempts in a row,
@@ -2285,6 +2285,14 @@ try { (function () {
     GM_setValue('cbHits366Migrated', true);
     if (Number(cfg.garageInt) === 300) { cfg.garageInt = 1800; GM_setValue('cbGarageInt', 1800); }
     if (Number(GM_getValue('cbOwSec', 0)) === 60) GM_setValue('cbOwSec', 180);
+  }
+
+  /* SELL ANY TIME (2000.377). With selling held to 23:45–00:30 the garage filled
+   * faster than one short window a night could clear it. Switched off ONCE; the
+   * switch stays in Settings for anyone who wants the window back. */
+  if (!GM_getValue('cbSellNight377', false)) {
+    GM_setValue('cbSellNight377', true);
+    cfg.garageSellNight = false; GM_setValue('cbGarageSellNight', false);
   }
 
   const tgMsgOn = {};
@@ -5673,6 +5681,9 @@ try { (function () {
   function parseOcDtmDoc(doc, kind, readyPhrase) {
     const lbl = doc.querySelector('#ctl00_lblMsg');
     const bodyTxt = (doc.body ? doc.body.textContent || '' : '');
+    // Jailed, the game answers with the jail page, which says nothing about the
+    // OC or DTM. Keep the stored timer rather than calling it "running" (2000.377).
+    if (lbl && /you are in jail/i.test(lbl.textContent || '')) return null;
     // The label when it exists, then the whole body. parseWaitSeconds normalises
     // whitespace itself, so the label's raw newlines no longer defeat it.
     const w = (lbl && parseWaitSeconds(lbl.textContent)) || parseWaitSeconds(bodyTxt);
@@ -8715,6 +8726,7 @@ try { (function () {
   }
 
   const SG_PUSH_INTERVAL_MS = 5 * 60 * 1000; // matches SG_TTL_MS above — no reason to differ
+  const SG_PUSH_REPEAT_MS = 30 * 60 * 1000;  // an unchanged report, at most this often
   /* Fire-and-forget, called once per mainLoop tick (like doForumRefresh()).
    * Gated by isHalted() itself, same as every other outbound call in §4's
    * doctrine — this isn't an alert that has to survive a stop, it's exactly
@@ -8724,10 +8736,12 @@ try { (function () {
     if (!sgPush.on || isHalted()) return;
     const anyOn = SG_PUSH_FIELDS.some(f => sgPushField[f.key]);
     if (!anyOn) return; // master on, nothing selected — nothing to send
-    const last = parseInt(localStorage.getItem('cbSgPushLast') || '0', 10);
+    // GM storage, not localStorage (2000.377): www and non-www are separate
+    // localStorage, so each kept its own clock and both sent.
+    const last = Number(GM_getValue('cbSgPushLast', 0)) || 0;
     const jitter = 0.75 + Math.random() * 0.5;
     if (Date.now() - last < SG_PUSH_INTERVAL_MS * jitter) return;
-    localStorage.setItem('cbSgPushLast', String(Date.now()));
+    GM_setValue('cbSgPushLast', Date.now());
 
     const bar = readBar();
     if (!bar) return;
@@ -8769,6 +8783,13 @@ try { (function () {
 
     const form = Object.keys(body).map(k => encodeURIComponent(k)+'='+encodeURIComponent(body[k])).join('&');
     const sentFields = SG_PUSH_FIELDS.filter(f => sgPushField[f.key]).map(f => f.key).join(', ') || 'none';
+    /* Nothing new is not sent again (2000.377, SG reported duplicates). The
+     * session length is left out of the comparison, as it always changes; an
+     * unchanged report still goes every 30 min so SG can see you are running. */
+    const same = JSON.stringify({ ...body, gametime: '' });
+    if (same === GM_getValue('cbSgPushBody', '') && Date.now() - (Number(GM_getValue('cbSgPushSentAt', 0)) || 0) < SG_PUSH_REPEAT_MS) return;
+    GM_setValue('cbSgPushBody', same);
+    GM_setValue('cbSgPushSentAt', Date.now());
     try {
       const respText = await sgPushPost(form);
       console.log(`${APP_TAG}[SGPUSH] sent (real data: ${sentFields}) — response:`, (respText||'').substring(0,200));
@@ -8868,10 +8889,10 @@ try { (function () {
   async function maybeFleetCheckin() {
     if (!fleet.on || !fleet.group.trim() || !fleet.token.trim() || isHalted()) return;
     if (sgBlocked(FLEET_URL)) return;   // 403 earlier — see sgTrip (2000.356)
-    const last = parseInt(localStorage.getItem('cbFleetLast') || '0', 10);
+    const last = Number(GM_getValue('cbFleetLast', 0)) || 0;   // shared by www / non-www (2000.377)
     const jitter = 0.75 + Math.random() * 0.5;
     if (Date.now() - last < FLEET_INTERVAL_MS * jitter) return;
-    localStorage.setItem('cbFleetLast', String(Date.now()));
+    GM_setValue('cbFleetLast', Date.now());
 
     const bar = readBar();
     const oc = getOc(), dtm = getDtm();
@@ -8959,17 +8980,17 @@ try { (function () {
     const reportedKey = 'cbKay' + type.toUpperCase() + 'Reported';
     const lastPushKey = 'cbKay' + type.toUpperCase() + 'LastPush';
     const wasReported = localStorage.getItem(reportedKey) === 'true';
-    const lastPush = parseInt(localStorage.getItem(lastPushKey) || '0', 10);
-    const due = Date.now() - lastPush >= KAY_REFRESH_MS;
-    if (ready) {
-      if (!wasReported || due) {
-        const ok = await kayPostAvail(type, true, city);
-        if (ok) { localStorage.setItem(reportedKey, 'true'); localStorage.setItem(lastPushKey, String(Date.now())); }
-      }
-    } else if (wasReported) {
-      const ok = await kayPostAvail(type, false, city);
-      if (ok) localStorage.setItem(reportedKey, 'false');
-    }
+    if (!ready && !wasReported) return;
+    /* CLAIM BEFORE SENDING (2000.377). The send was recorded only when the reply
+     * arrived; a page lives seconds, so a page change lost the reply and the next
+     * page sent the same thing again. Now the same state goes at most once per
+     * KAY_REFRESH_MS. */
+    const [was, at] = String(GM_getValue(lastPushKey, '')).split('|');
+    if (was === String(ready) && Date.now() - (Number(at) || 0) < KAY_REFRESH_MS) return;
+    GM_setValue(lastPushKey, ready + '|' + Date.now());
+    if (ready) localStorage.setItem(reportedKey, 'true');   // so a later "not ready" is still sent
+    const ok = await kayPostAvail(type, ready, city);
+    if (ok && !ready) localStorage.setItem(reportedKey, 'false');
   }
 
   // Fire-and-forget, called once per mainLoop tick. Gated by isHalted() —
