@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.377
+// @version      2000.378
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.377
+/*  Jarvis Bot 2000.378
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -442,7 +442,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.377';
+  const APP_VERSION = '2000.378';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -8695,6 +8695,12 @@ try { (function () {
   const sgPush = { on: GM_getValue('cbSgPushOn', false) };
   const sgPushField = {};
   SG_PUSH_FIELDS.forEach(f => { sgPushField[f.key] = GM_getValue('cbSgPushField_'+f.key, false); });
+  /* HOW OFTEN each report goes (2000.378), set in Settings → System. Defaults are
+   * the reference script's: stats 5 min, Fleet Check-in 12s, Kay 20s. */
+  function sendEvery(v, def, lo, hi) { const n = parseInt(v, 10); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : def; }
+  let sgPushMin = sendEvery(GM_getValue('cbSgPushMin', 5), 5, 1, 60);
+  let fleetSec  = sendEvery(GM_getValue('cbFleetSec', 12), 12, 10, 3600);
+  let kaySec    = sendEvery(GM_getValue('cbKaySec', 20), 20, 10, 600);
   function saveSgPush() {
     GM_setValue('cbSgPushOn', sgPush.on);
     SG_PUSH_FIELDS.forEach(f => GM_setValue('cbSgPushField_'+f.key, sgPushField[f.key]));
@@ -8725,7 +8731,6 @@ try { (function () {
     return Math.round((Date.now() - start) / 60000);
   }
 
-  const SG_PUSH_INTERVAL_MS = 5 * 60 * 1000; // matches SG_TTL_MS above — no reason to differ
   const SG_PUSH_REPEAT_MS = 30 * 60 * 1000;  // an unchanged report, at most this often
   /* Fire-and-forget, called once per mainLoop tick (like doForumRefresh()).
    * Gated by isHalted() itself, same as every other outbound call in §4's
@@ -8740,7 +8745,7 @@ try { (function () {
     // localStorage, so each kept its own clock and both sent.
     const last = Number(GM_getValue('cbSgPushLast', 0)) || 0;
     const jitter = 0.75 + Math.random() * 0.5;
-    if (Date.now() - last < SG_PUSH_INTERVAL_MS * jitter) return;
+    if (Date.now() - last < sgPushMin * 60000 * jitter) return;
     GM_setValue('cbSgPushLast', Date.now());
 
     const bar = readBar();
@@ -8885,13 +8890,12 @@ try { (function () {
     return t.total + 's';
   }
 
-  const FLEET_INTERVAL_MS = 5 * 60 * 1000; // same cadence as the SG push above
   async function maybeFleetCheckin() {
     if (!fleet.on || !fleet.group.trim() || !fleet.token.trim() || isHalted()) return;
     if (sgBlocked(FLEET_URL)) return;   // 403 earlier — see sgTrip (2000.356)
     const last = Number(GM_getValue('cbFleetLast', 0)) || 0;   // shared by www / non-www (2000.377)
-    const jitter = 0.75 + Math.random() * 0.5;
-    if (Date.now() - last < FLEET_INTERVAL_MS * jitter) return;
+    // No jitter: it was re-rolled every tick, so a short gap always came out early.
+    if (Date.now() - last < fleetSec * 1000) return;
     GM_setValue('cbFleetLast', Date.now());
 
     const bar = readBar();
@@ -8921,7 +8925,7 @@ try { (function () {
       // acted on.
     };
 
-    console.log(`${APP_TAG}[FLEET] sending:`, payload);
+    dlog(`${APP_TAG}[FLEET] sending:`, payload);
     return new Promise(resolve => {
       GM_xmlhttpRequest({
         method:'POST', url: FLEET_URL, timeout:15000,
@@ -8955,12 +8959,11 @@ try { (function () {
    * cleaner than the reference's own scattered cooldown-key reads, same
    * meaning. Debounced the same way the reference does: a POST only goes
    * out when the reported ready/busy state actually CHANGES, or once every
-   * KAY_REFRESH_MS as a periodic re-affirm — not on every tick.
+   * kaySec seconds as a periodic re-affirm — not on every tick.
    */
   const KAY_WORKER_URL = 'https://tmn-tf-ocdtm.teddybear.workers.dev';
   const KAY_SHARED_SECRET = 'Attack!Skill!Observe!Accident!Dirt2';
   const KAY_TICK_MS = 15000;    // don't even evaluate more often than this
-  const KAY_REFRESH_MS = 20000; // re-affirm an unchanged state at least this often
   let _kayLastSync = 0;
 
   function kayPostAvail(type, ready, city) {
@@ -8984,9 +8987,9 @@ try { (function () {
     /* CLAIM BEFORE SENDING (2000.377). The send was recorded only when the reply
      * arrived; a page lives seconds, so a page change lost the reply and the next
      * page sent the same thing again. Now the same state goes at most once per
-     * KAY_REFRESH_MS. */
+     * kaySec. */
     const [was, at] = String(GM_getValue(lastPushKey, '')).split('|');
-    if (was === String(ready) && Date.now() - (Number(at) || 0) < KAY_REFRESH_MS) return;
+    if (was === String(ready) && Date.now() - (Number(at) || 0) < kaySec * 1000) return;
     GM_setValue(lastPushKey, ready + '|' + Date.now());
     if (ready) localStorage.setItem(reportedKey, 'true');   // so a later "not ready" is still sent
     const ok = await kayPostAvail(type, ready, city);
@@ -9010,7 +9013,7 @@ try { (function () {
 
   async function maybeKaySync() {
     if (isHalted()) return;
-    if (Date.now() - _kayLastSync < KAY_TICK_MS) return;
+    if (Date.now() - _kayLastSync < Math.min(KAY_TICK_MS, kaySec * 1000)) return;
     if (!cfg.kayWorkerOn) {
       // Switched off while listed: come off the list once, then stay quiet.
       if (!st.player || (localStorage.getItem('cbKayOCReported') !== 'true' && localStorage.getItem('cbKayDTMReported') !== 'true')) return;
@@ -13703,9 +13706,14 @@ try { (function () {
             <div class="jb-grid" id="jb-sgpush-fields">
               ${SG_PUSH_FIELDS.map(f => `<label class="jb-switch" style="font-size:10px"><input type="checkbox" class="jb-sgpush-field-cb" data-key="${f.key}" ${sgPushField[f.key]?'checked':''}> ${esc(f.label)}</label>`).join('')}
             </div>
+            <div class="jb-mb">
+              <label class="jb-label">Send every (minutes)</label>
+              <input class="jb-input" type="number" id="jb-sgpush-min" min="1" max="60" value="${sgPushMin}">
+              <div class="jb-sub" style="font-size:9px">Default 5. An unchanged report goes at most every 30 minutes.</div>
+            </div>
             <hr class="jb-sep">
             <div class="jb-sect-title">Fleet Check-in</div>
-            <div class="jb-sub jb-mb" style="color:var(--jb-warning)">⚠️ A separate, different outbound feature to the push above — sends a status snapshot (OC/DTM timers, city, rank, cash, health, ammo, credits, session length) to <b>helper.starvinggeeks.net</b> every few minutes, authenticated with your own group + token. Off by default; needs the switch AND both fields below filled in. <b>Send-only</b> — nothing sent back by the server is ever read or acted on.</div>
+            <div class="jb-sub jb-mb" style="color:var(--jb-warning)">⚠️ A separate, different outbound feature to the push above — sends a status snapshot (OC/DTM timers, city, rank, cash, health, ammo, credits, session length) to <b>helper.starvinggeeks.net</b> at the interval below, authenticated with your own group + token. Off by default; needs the switch AND both fields below filled in. <b>Send-only</b> — nothing sent back by the server is ever read or acted on.</div>
             <label class="jb-switch jb-mb"><input type="checkbox" id="jb-fleet-on" ${fleet.on?'checked':''}> 📡 Enable Fleet Check-in</label>
             <div class="jb-mb">
               <label class="jb-label">Group</label>
@@ -13715,6 +13723,11 @@ try { (function () {
               <label class="jb-label">Token</label>
               <input class="jb-input" type="password" id="jb-fleet-token" value="${esc(fleet.token)}" placeholder="Group token" autocomplete="off">
             </div>
+            <div class="jb-mb">
+              <label class="jb-label">Check in every (seconds)</label>
+              <input class="jb-input" type="number" id="jb-fleet-sec" min="10" max="3600" value="${fleetSec}">
+              <div class="jb-sub" style="font-size:9px">Default 12, as the superscript. Lowest 10.</div>
+            </div>
             <div class="jb-sub jb-mb" style="color:var(--jb-text-ter);font-size:9px">Group/name/version/running/OC/DTM status are always sent — that's the point of the feature. The extra fields below are optional; an unticked one goes out as blank, never the real value.</div>
             <div class="jb-grid" id="jb-fleet-fields">
               ${FLEET_FIELDS.map(f => `<label class="jb-switch" style="font-size:10px"><input type="checkbox" class="jb-fleet-field-cb" data-key="${f.key}" ${fleetField[f.key]?'checked':''}> ${esc(f.label)}</label>`).join('')}
@@ -13723,6 +13736,11 @@ try { (function () {
             <div class="jb-sect-title">Kay Worker (OC/DTM availability)</div>
             <div class="jb-sub jb-mb" style="color:var(--jb-warning)">⚠️ A separate, different outbound feature to the push above — posts a bare ready/busy flag for OC and DTM to <b>tmn-tf-ocdtm.teddybear.workers.dev</b>, teddybear/Kay's SHARED coordination worker used by the wider community running the reference bot, not something private to this account. Uses the reference script's own built-in credential — there is nothing to fill in — so the only control is the switch. Off by default.</div>
             <label class="jb-switch jb-mb"><input type="checkbox" id="jb-kay-on" ${cfg.kayWorkerOn?'checked':''}> 🛰️ Enable Kay Worker sync</label>
+            <div class="jb-mb">
+              <label class="jb-label">Report "ready" again every (seconds)</label>
+              <input class="jb-input" type="number" id="jb-kay-sec" min="10" max="600" value="${kaySec}">
+              <div class="jb-sub" style="font-size:9px">Default 20, as the superscript. A change is sent straight away.</div>
+            </div>
             <hr class="jb-sep">
             <div class="jb-row">
               <button class="jb-btn jb-btn-danger" id="jb-reset-all">Reset All</button>
@@ -14822,6 +14840,16 @@ try { (function () {
       cb.addEventListener('change', e => {
         const k = e.target.dataset.key;
         if (k in sgPushField) { sgPushField[k] = e.target.checked; saveSgPush(); }
+      });
+    });
+    // How often each report goes (2000.378). An empty box falls back to the default.
+    [['#jb-sgpush-min', 'cbSgPushMin', 5, 1, 60, v => { sgPushMin = v; }],
+     ['#jb-fleet-sec',  'cbFleetSec', 12, 10, 3600, v => { fleetSec = v; }],
+     ['#jb-kay-sec',    'cbKaySec',   20, 10, 600,  v => { kaySec = v; }]].forEach(([sel, key, def, lo, hi, set]) => {
+      const el = _shadow.querySelector(sel);
+      if (el) el.addEventListener('change', e => {
+        const v = sendEvery(e.target.value, def, lo, hi);
+        e.target.value = v; set(v); GM_setValue(key, v);
       });
     });
     // Fleet Check-in — separate feature, separate credentials, send-only.
