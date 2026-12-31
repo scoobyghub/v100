@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jarvis Bot
 // @namespace    http://tampermonkey.net/
-// @version      2000.378
+// @version      2000.379
 // @description  Jarvis Bot — automated game assistant with Office-style UI, light/dark theme, Telegram alerts, OC/DTM auto-accept, online watch, garage management
 // @author       Jarvis
 // @match        *://www.tmn2010.net/login.aspx*
@@ -37,7 +37,7 @@
 // @downloadURL  https://gist.githubusercontent.com/scoobyghub/32b6a0336551df6e3b3a036e39155fdc/raw/Jarvis.user.js
 // ==/UserScript==
 
-/*  Jarvis Bot 2000.378
+/*  Jarvis Bot 2000.379
  *  Game automation assistant — MS Office inspired UI
  *  Features: auto crime/gta/booze/jail, garage crusher,
  *  OC/DTM invite accept, team creation, online watch,
@@ -442,7 +442,7 @@ try { (function () {
   /* === CONSTANTS & HELPERS === */
 
   const APP_NAME    = 'Jarvis Bot';
-  const APP_VERSION = '2000.378';
+  const APP_VERSION = '2000.379';
   const APP_TAG     = '[JB]';
 
   // Verbose logging (off by default) — gates high-frequency chatter like the
@@ -2293,6 +2293,13 @@ try { (function () {
   if (!GM_getValue('cbSellNight377', false)) {
     GM_setValue('cbSellNight377', true);
     cfg.garageSellNight = false; GM_setValue('cbGarageSellNight', false);
+  }
+
+  /* HOLD HQ LIMIT 50 → 100 (2000.379). A device set to the old limit moves to the
+   * new one, ONCE. Any other value is left as it was chosen. */
+  if (!GM_getValue('cbHoldHqMax379', false)) {
+    GM_setValue('cbHoldHqMax379', true);
+    if (Number(cfg.holdHqMax) === 50) { cfg.holdHqMax = 100; GM_setValue('cbHoldHqMax', 100); }
   }
 
   const tgMsgOn = {};
@@ -13591,7 +13598,7 @@ try { (function () {
             </div>
             <div class="jb-row jb-mb">
               <label class="jb-label" style="white-space:nowrap">Give up after:</label>
-              <input class="jb-input jb-input-sm" type="number" id="jb-hq-max" value="${cfg.holdHqMax}" min="1" max="50">
+              <input class="jb-input jb-input-sm" type="number" id="jb-hq-max" value="${cfg.holdHqMax}" min="1" max="100">
               <span class="jb-sub">entries, then switch off</span>
             </div>
             <div class="jb-sub jb-mb" style="color:var(--jb-text-ter);font-size:9px"><b>It never enters a damaged HQ</b> — if the building is destroyed while you're inside it, you die, so a non-zero damage reading means it refuses and alerts instead. <b>It won't travel for you</b> either: wrong city and it says so and waits, because travel has its own long cooldown and stranding you somewhere under fire should be your call. And it <b>switches itself off at the cap</b> — left on and forgotten this would idle away a whole day.</div>
@@ -15086,7 +15093,7 @@ try { (function () {
       }); }
     { const hx = _shadow.querySelector('#jb-hq-max');
       if (hx) hx.addEventListener('change', e => {
-        cfg.holdHqMax = Math.max(1, Math.min(50, parseInt(e.target.value,10)||6));
+        cfg.holdHqMax = Math.max(1, Math.min(100, parseInt(e.target.value,10)||6));
         e.target.value = cfg.holdHqMax; GM_setValue('cbHoldHqMax', cfg.holdHqMax);
       }); }
 
